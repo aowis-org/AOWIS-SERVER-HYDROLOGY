@@ -8,6 +8,7 @@ are required. Run through CTest or pass the built server executable explicitly.
 
 import http.server
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -29,14 +30,26 @@ class MapFixture(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         uri = urlsplit(self.path)
-        if uri.path != "/terrain/v1/analysis/grid":
+        native = uri.path == "/terrain/v1/native/grid"
+        if not native and uri.path != "/terrain/v1/analysis/grid":
             self.send_error(404)
             return
         query = parse_qs(uri.query)
         try:
-            columns = int(query["columns"][0])
-            rows = int(query["rows"][0])
             assert query["dataset"] == ["copernicus-glo30"]
+            if native:
+                assert "columns" not in query and "rows" not in query
+                step = 0.00025
+                west, south, east, north = (float(query[key][0])
+                                            for key in ("west", "south", "east", "north"))
+                x0 = math.floor(west / step + 0.5 + 1e-8)
+                y0 = math.floor(-north / step + 0.5 + 1e-8)
+                columns = math.ceil(east / step + 0.5 - 1e-8) - x0
+                rows = math.ceil(-south / step + 0.5 - 1e-8) - y0
+            else:
+                columns = int(query["columns"][0])
+                rows = int(query["rows"][0])
+                x0 = y0 = 0
             assert 1 <= rows <= 256 and 1 <= columns <= 256
         except (KeyError, ValueError, AssertionError):
             self.send_error(400)
@@ -45,11 +58,22 @@ class MapFixture(http.server.BaseHTTPRequestHandler):
         if release is not None and not release.wait(timeout=15):
             self.send_error(503, "Mock terrain request timed out")
             return
-        values = [float(1000 - 10 * y - x)
+        values = [float(1000 - 10 * (y + (y0 + 200000 if native else 0))
+                        - (x + (x0 - 32000 if native else 0)))
                   for y in range(rows) for x in range(columns)]
         data = struct.pack("<" + "f" * len(values), *values)
+        if native:
+            metadata = json.dumps({
+                "dataset": "copernicus-glo30", "horizontal_crs": "EPSG:4326",
+                "vertical_datum": "egm2008", "nodata": "NaN",
+                "first_longitude_deg": x0 * step, "first_latitude_deg": -y0 * step,
+                "columns": columns, "rows": rows,
+                "step_lon_deg": step, "step_lat_deg": step,
+            }, separators=(",", ":")).encode()
+            data = struct.pack("<I", len(metadata)) + metadata + data
         self.send_response(200)
-        self.send_header("Content-Type", "application/vnd.aowis.dem-f32le")
+        self.send_header("Content-Type", "application/vnd.aowis.native-dem-v1" if native
+                         else "application/vnd.aowis.dem-f32le")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -339,6 +363,32 @@ class HttpContractTests(unittest.TestCase):
         finally:
             release.set()
             del self.map_server.terrain_release
+
+    def test_native_grid_job(self):
+        request = {"west": 8.0001, "south": 50.0001, "east": 8.001,
+                   "north": 50.001, "grid_mode": "native"}
+        self.expect_json(400, "POST", "/v1/jobs", dict(request, resolution_m=30))
+        self.expect_json(400, "POST", "/v1/jobs", dict(request, grid_mode="bogus"))
+        created = self.expect_json(202, "POST", "/v1/jobs", request)
+        job = self.await_completed(created["id"])
+        self.assertEqual(job["grid_mode"], "native")
+        self.assertTrue(job["grid_ready"])
+        self.assertEqual(job["requested_bounds"]["west"], request["west"])
+        self.assertAlmostEqual(job["west"], 7.999875, places=10)
+        self.assertAlmostEqual(job["north"], 50.001125, places=10)
+        self.assertEqual((job["columns"], job["rows"]), (5, 5))
+        self.assertAlmostEqual(job["step_lon_deg"], 0.00025)
+        self.assertAlmostEqual(job["step_lat_deg"], 0.00025)
+        _, first = self.raster(job["id"], "elevation", 5, 5)
+        shifted = self.expect_json(202, "POST", "/v1/jobs",
+            dict(request, west=8.0003, east=8.0012))
+        other = self.await_completed(shifted["id"])
+        self.assertAlmostEqual(other["west"], job["west"] + job["step_lon_deg"], places=10)
+        _, second = self.raster(other["id"], "elevation", 5, 5)
+        a = struct.unpack("<25f", first)
+        b = struct.unpack("<25f", second)
+        for row in range(5):
+            self.assertEqual(a[row * 5 + 1:row * 5 + 5], b[row * 5:row * 5 + 4])
 
     def test_analysis_products_rainfall_and_restart(self):
         first = self.submit()

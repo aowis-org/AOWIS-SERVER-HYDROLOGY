@@ -44,6 +44,7 @@ struct AnalysisRequest
     std::uint32_t maximum_breach_path_cells = 8;
     double maximum_breach_excavation_m3 = 100000.0;
     std::uint32_t maximum_breach_candidates = 2000;
+    bool native_aligned = false;  // Ignore resolution_m; use Map's native lattice.
 };
 
 struct CachedBasinHierarchy; // service-internal decoded hierarchy + UUID index

@@ -203,6 +203,15 @@ void Server::setupRoutes()
             !readDouble(json, QStringLiteral("east"), &analysis.east) ||
             !readDouble(json, QStringLiteral("north"), &analysis.north))
             return errorResponse(QStringLiteral("Provide numeric WGS84 bounds"), Status::BadRequest);
+        if (json.contains(QStringLiteral("grid_mode")))
+        {
+            const QString mode = json.value(QStringLiteral("grid_mode")).toString();
+            if (mode != QStringLiteral("native") && mode != QStringLiteral("requested"))
+                return errorResponse(QStringLiteral("Invalid grid_mode; use native or requested"), Status::BadRequest);
+            analysis.native_aligned = mode == QStringLiteral("native");
+        }
+        if (analysis.native_aligned && json.contains(QStringLiteral("resolution_m")))
+            return errorResponse(QStringLiteral("Native grid mode does not accept resolution_m"), Status::BadRequest);
         if (json.contains(QStringLiteral("resolution_m")) &&
             !readDouble(json, QStringLiteral("resolution_m"), &analysis.resolution_m))
             return errorResponse(QStringLiteral("Invalid resolution_m"), Status::BadRequest);

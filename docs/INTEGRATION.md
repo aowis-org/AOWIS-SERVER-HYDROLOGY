@@ -86,6 +86,39 @@ GLO-30 terrain) remain explicitly identified. Terrain input is never silently
 filled where a source patch is incomplete. The production HTTP executable
 uses Map REST; optional GDAL GeoTIFF readers are for testing/development.
 
+### Native DEM job mode
+
+Set `AnalysisRequest::native_aligned = true` in C++ or `"grid_mode":"native"`
+in POST /v1/jobs (omit `resolution_m`). The default remains the existing
+requested-resolution grid. The native mode requires Map's
+`GET /terrain/v1/native/grid` response (`application/vnd.aowis.native-dem-v1`:
+a little-endian uint32 JSON length, UTF-8 metadata, then float32 elevations).
+The local Map adapter uses the same native geometry through
+`TerrainAnalysisGridRequest::native_aligned`. Custom terrain-reader callbacks
+only support the requested-grid mode.
+
+Geometry discovery runs asynchronously on the analysis worker. It probes a
+small window to obtain the authoritative source lattice and aligns the job
+domain to its sample footprints. Because a Map native window is limited to
+512 samples per axis, the full grid is fetched using the existing patch
+scheduler and its configured concurrency. Every native patch must match
+the expected sample centres, dimensions, spacing and vertical datum before
+it is placed into the DEM. Source-grid spacing transitions or incompatible
+data fail the job, rather than silently resampling.
+
+While `grid_ready` is false the native job's numeric grid fields are not
+usable. Once true, the existing job geometry fields describe the exact
+native analysis grid in the Hydrology convention: first sample centre
+minus half a step in longitude, plus half a step in latitude. The requested
+envelope is also persisted as `requested_bounds`. While the geometry is
+being discovered, and through job completion, the scheduler conservatively
+reserves the smaller of the configured maximum cells and active cell budget;
+actual dimensions are checked before full-raster allocation. The existing
+Map patch metrics exclude the small geometry probe, which is timed separately
+as `native_grid_resolution` (also included in overall terrain-fetch time).
+No changes are needed to raster window, downstream, rainfall or inundation
+result formats.
+
 ## Jobs, persistence and concurrency
 
 - The analysis service owns UUID jobs, bounded requests, stage status,

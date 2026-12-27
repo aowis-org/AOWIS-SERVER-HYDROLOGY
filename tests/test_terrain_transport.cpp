@@ -2,8 +2,15 @@
 #undef NDEBUG
 #endif
 #include <aowis/hydrology/terrain_source.h>
+#include <aowis/hydrology/service.h>
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#include <QThread>
 #include <QHostAddress>
 #include <QSharedPointer>
 #include <QTcpServer>
@@ -45,6 +52,8 @@ int main(int argc, char **argv)
     int maximum_pending_responses = 0;
     bool delay_responses = false;
     bool fail_responses = false;
+    bool native_mismatch = false;
+    bool malformed_native = false;
     QString expected_path = QStringLiteral("/terrain/v1/analysis/grid");
     std::vector<QString> patch_coordinates;
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&]()
@@ -72,14 +81,26 @@ int main(int argc, char **argv)
                     assert(requested.path() == expected_path);
                     const QUrlQuery query(requested);
                     assert(query.queryItemValue(QStringLiteral("dataset")) == QStringLiteral("copernicus-glo30"));
-                    const int width = query.queryItemValue(QStringLiteral("columns")).toInt();
-                    const int height = query.queryItemValue(QStringLiteral("rows")).toInt();
+                    const bool native = requested.path().endsWith(QStringLiteral("/native/grid"));
                     const double west = query.queryItemValue(QStringLiteral("west")).toDouble();
                     const double north = query.queryItemValue(QStringLiteral("north")).toDouble();
-                    const int x0 = int(std::lround((west - geometry.geometry.origin_x) /
-                        geometry.geometry.pixel_width));
-                    const int y0 = int(std::lround((geometry.geometry.origin_y - north) /
-                        geometry.geometry.pixel_height));
+                    const double dx = geometry.geometry.pixel_width;
+                    const double dy = geometry.geometry.pixel_height;
+                    const double x = (west - geometry.geometry.origin_x) / dx;
+                    const double y = (geometry.geometry.origin_y - north) / dy;
+                    int width = query.queryItemValue(QStringLiteral("columns")).toInt();
+                    int height = query.queryItemValue(QStringLiteral("rows")).toInt();
+                    const int x0 = native ? int(std::floor(x + 1e-8)) : int(std::lround(x));
+                    const int y0 = native ? int(std::floor(y + 1e-8)) : int(std::lround(y));
+                    if (native)
+                    {
+                        assert(!query.hasQueryItem(QStringLiteral("columns")));
+                        assert(!query.hasQueryItem(QStringLiteral("rows")));
+                        const double east = query.queryItemValue(QStringLiteral("east")).toDouble();
+                        const double south = query.queryItemValue(QStringLiteral("south")).toDouble();
+                        width = int(std::ceil((east - geometry.geometry.origin_x) / dx - 1e-8)) - x0;
+                        height = int(std::ceil((geometry.geometry.origin_y - south) / dy - 1e-8)) - y0;
+                    }
                     assert(width >= 1 && width <= 3);
                     assert(height >= 1 && height <= 3);
                     assert(x0 >= 0 && y0 >= 0);
@@ -99,10 +120,33 @@ int main(int argc, char **argv)
                             qToLittleEndian<quint32>(bits, body.data() +
                                 (row * width + column) * 4);
                         }
+                    if (native)
+                    {
+                        const QJsonObject metadata{
+                            {QStringLiteral("dataset"), QStringLiteral("copernicus-glo30")},
+                            {QStringLiteral("horizontal_crs"), QStringLiteral("EPSG:4326")},
+                            {QStringLiteral("vertical_datum"), QStringLiteral("egm2008")},
+                            {QStringLiteral("first_longitude_deg"),
+                                geometry.geometry.origin_x + (x0 + 0.5 + (native_mismatch ? 0.25 : 0)) * dx},
+                            {QStringLiteral("first_latitude_deg"), geometry.geometry.origin_y - (y0 + 0.5) * dy},
+                            {QStringLiteral("step_lon_deg"), dx},
+                            {QStringLiteral("step_lat_deg"), dy},
+                            {QStringLiteral("columns"), width},
+                            {QStringLiteral("rows"), height},
+                            {QStringLiteral("nodata"), QStringLiteral("NaN")}
+                        };
+                        const QByteArray json = QJsonDocument(metadata).toJson(QJsonDocument::Compact);
+                        QByteArray framed(4, '\0');
+                        qToLittleEndian<quint32>(malformed_native ? 99999 : quint32(json.size()), framed.data());
+                        framed.append(json);
+                        framed.append(body);
+                        body = framed;
+                    }
                     const QByteArray response = fail_responses
                         ? QByteArray("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
                         : QByteArray("HTTP/1.1 200 OK\r\n") +
-                            "Content-Type: application/vnd.aowis.dem-f32le\r\n" +
+                            (native ? "Content-Type: application/vnd.aowis.native-dem-v1\r\n"
+                                    : "Content-Type: application/vnd.aowis.dem-f32le\r\n") +
                             "Content-Length: " + QByteArray::number(body.size()) + "\r\n" +
                             "Connection: keep-alive\r\n\r\n" + body;
                     ++pending_responses;
@@ -243,6 +287,134 @@ int main(int argc, char **argv)
         const ElevationGrid prefixed = readTerrain(source, geometry,
             QStringLiteral("copernicus-glo30"), running);
         assert(prefixed.elevations_m == loaded.elevations_m);
+    }
+    // Native mode: a single probe discovers the Map lattice; irregular
+    // requested bounds yield the original cell footprints and exact samples.
+    expected_path = QStringLiteral("/map/terrain/v1/native/grid");
+    source.max_concurrent_requests = 4;
+    const auto &g = geometry.geometry;
+    const auto bounds = TerrainBounds{g.origin_x + 0.2 * g.pixel_width,
+        g.origin_y - 4.8 * g.pixel_height, g.origin_x + 6.8 * g.pixel_width,
+        g.origin_y - 0.2 * g.pixel_height};
+    const QString dataset = QStringLiteral("copernicus-glo30");
+    const auto discovered = resolveNativeTerrainGeometry(source, bounds, dataset, 100, running);
+    assert(discovered.columns == 7 && discovered.rows == 5);
+    assert(std::abs(discovered.geometry.origin_x - g.origin_x) < 1e-12);
+    assert(std::abs(discovered.geometry.origin_y - g.origin_y) < 1e-12);
+    assert(discovered.geometry.pixel_width == g.pixel_width);
+    assert(discovered.geometry.pixel_height == g.pixel_height);
+    assert(discovered.geometry.vertical_datum == VerticalDatum::Egm2008);
+    assert(discovered.elevations_m.empty());
+    const auto shifted = resolveNativeTerrainGeometry(source,
+        {bounds.west + 0.1 * g.pixel_width, bounds.south + 0.1 * g.pixel_height,
+         bounds.east - 0.1 * g.pixel_width, bounds.north - 0.1 * g.pixel_height},
+        dataset, 100, running);
+    assert(shifted.columns == discovered.columns && shifted.rows == discovered.rows);
+    assert(std::abs(shifted.geometry.origin_x - discovered.geometry.origin_x) < 1e-12);
+    assert(std::abs(shifted.geometry.origin_y - discovered.geometry.origin_y) < 1e-12);
+    TerrainFetchMetrics native_metrics;
+    const auto native_data = readTerrain(source, discovered, dataset, running, &native_metrics, true);
+    assert(native_data.elevations_m == loaded.elevations_m);
+    assert(native_metrics.patch_count == 6);
+    assert(native_metrics.response_bytes > 35 * sizeof(float));
+
+    bool rejected = false;
+    try { (void)resolveNativeTerrainGeometry(source, bounds, dataset, 34, running); }
+    catch (const std::runtime_error &) { rejected = true; }
+    assert(rejected);
+    native_mismatch = true;
+    rejected = false;
+    try { (void)readTerrain(source, discovered, dataset, running, nullptr, true); }
+    catch (const std::runtime_error &) { rejected = true; }
+    assert(rejected);
+    native_mismatch = false;
+    malformed_native = true;
+    rejected = false;
+    try { (void)resolveNativeTerrainGeometry(source, bounds, dataset, 100, running); }
+    catch (const std::runtime_error &) { rejected = true; }
+    assert(rejected);
+    malformed_native = false;
+
+    // End-to-end native job: submission remains asynchronous, the source
+    // geometry is published before analysis, and raster windows use it.
+    QTemporaryDir output;
+    assert(output.isValid());
+    ServiceConfig config;
+    config.output_directory = output.path();
+    config.source = source;
+    config.maximum_cells = 100;
+    config.max_active_terrain_cells = 50;
+    QString error;
+    QString native_id;
+    {
+        AnalysisService service(config);
+        assert(service.initialize(&error));
+        AnalysisRequest request;
+        request.west = bounds.west;
+        request.south = bounds.south;
+        request.east = bounds.east;
+        request.north = bounds.north;
+        request.native_aligned = true;
+        native_id = service.submit(request, &error);
+        assert(!native_id.isEmpty());
+        assert(service.job(native_id).value(QStringLiteral("grid_mode")).toString() == QStringLiteral("native"));
+        // No mock server events have been processed since submit, so the
+        // geometry probe cannot have completed yet.
+        assert(!service.job(native_id).value(QStringLiteral("grid_ready")).toBool());
+        assert(service.terrainJobCapacity().value(QStringLiteral("active_cells")).toInt() == 50);
+        QElapsedTimer timer;
+        timer.start();
+        QJsonObject job;
+        do
+        {
+            application.processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(1);
+            job = service.job(native_id);
+        }
+        while (job.value(QStringLiteral("state")).toString() != QStringLiteral("completed") &&
+               job.value(QStringLiteral("state")).toString() != QStringLiteral("failed") &&
+               timer.elapsed() < 15000);
+        assert(job.value(QStringLiteral("state")).toString() == QStringLiteral("completed"));
+        assert(job.value(QStringLiteral("grid_ready")).toBool());
+        assert(job.value(QStringLiteral("columns")).toInt() == 7);
+        assert(job.value(QStringLiteral("rows")).toInt() == 5);
+        assert(std::abs(job.value(QStringLiteral("west")).toDouble() - g.origin_x) < 1e-12);
+        assert(std::abs(job.value(QStringLiteral("north")).toDouble() - g.origin_y) < 1e-12);
+        const QByteArray raster = service.rasterWindow(native_id, QStringLiteral("elevation"),
+            0, 0, 7, 5, &error);
+        assert(error.isEmpty() && raster.size() == 35 * 4);
+        for (int i = 0; i < 35; ++i)
+        {
+            const quint32 bits = qFromLittleEndian<quint32>(raster.constData() + i * 4);
+            float elevation;
+            std::memcpy(&elevation, &bits, sizeof(elevation));
+            assert(elevation == loaded.elevations_m[std::size_t(i)]);
+        }
+        // Native geometry limits are checked after probing, before allocating
+        // or reading the full-size DEM.
+        config.max_active_terrain_cells = 34;
+    }
+    {
+        AnalysisService limited(config);
+        assert(limited.initialize(&error));
+        AnalysisRequest request;
+        request.west = bounds.west; request.south = bounds.south;
+        request.east = bounds.east; request.north = bounds.north;
+        request.native_aligned = true;
+        const QString limited_id = limited.submit(request, &error);
+        assert(!limited_id.isEmpty());
+        QElapsedTimer timer;
+        timer.start();
+        while (limited.job(limited_id).value(QStringLiteral("state")).toString() != QStringLiteral("failed") &&
+               timer.elapsed() < 5000)
+        {
+            application.processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(1);
+        }
+        assert(limited.job(limited_id).value(QStringLiteral("state")).toString() == QStringLiteral("failed"));
+        assert(!limited.job(limited_id).value(QStringLiteral("grid_ready")).toBool());
+        assert(limited.job(native_id).value(QStringLiteral("grid_mode")).toString() == QStringLiteral("native"));
+        assert(limited.job(native_id).value(QStringLiteral("grid_ready")).toBool());
     }
     // Never accept an unbounded number of requests from a malformed library
     // config, even when the caller bypasses the REST server INI parser.

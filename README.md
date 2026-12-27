@@ -316,6 +316,25 @@ curl -sS http://127.0.0.1:8123/v1/jobs
 curl -sS http://127.0.0.1:8123/v1/jobs/JOB_UUID
 ```
 
+To use the original Map DEM lattice, submit `grid_mode: "native"`
+**instead of** `resolution_m` (requires Map's native-grid API):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8123/v1/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"west":8.600,"south":50.650,"east":8.610,"north":50.660,"grid_mode":"native","fill_depressions":true}'
+```
+
+The worker discovers the native spacing and snaps the analysis bounds to its
+sample footprints, validates the configured cell budget, then fetches the
+original elevations in bounded native windows. The job reports `grid_ready`
+once the exact geometry is known; use its published `west`, `north`, steps,
+columns and rows for all result coordinates. These are outer cell edges as
+before, not sample centres. The supplied rainfall polygon is unaffected.
+Requests without `grid_mode` (or with `grid_mode: "requested"`) retain the
+existing resolution-based behavior. Mixed native spacing must be split into
+separate uniform-grid analyses; no interpolation fallback is performed.
+
 Job submission returns a UUID. Statuses include queued, terrain fetch,
 analysis, basin processing, saving, completion, cancellation and failure.
 Results persist across restarts; interrupted jobs are marked failed.

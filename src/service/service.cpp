@@ -52,6 +52,8 @@ struct AnalysisService::Job
     QString error;
     QString dataset;
     ElevationGrid grid;
+    bool native_aligned = false;
+    TerrainBounds requested_bounds;
     AnalysisOptions options;
     std::uint64_t conditioned_cells = 0;
     float maximum_fill_m = 0.0f;
@@ -1081,6 +1083,17 @@ QJsonObject AnalysisService::jobJson(const QSharedPointer<Job> &job) const
     result.insert(QStringLiteral("state"), job->state);
     result.insert(QStringLiteral("error"), job->error);
     result.insert(QStringLiteral("dataset"), job->dataset);
+    result.insert(QStringLiteral("grid_mode"), job->native_aligned
+        ? QStringLiteral("native") : QStringLiteral("requested"));
+    if (job->native_aligned)
+    {
+        result.insert(QStringLiteral("grid_ready"), job->grid.columns != 0 && job->grid.rows != 0);
+        result.insert(QStringLiteral("requested_bounds"), QJsonObject{
+            {QStringLiteral("west"), job->requested_bounds.west},
+            {QStringLiteral("south"), job->requested_bounds.south},
+            {QStringLiteral("east"), job->requested_bounds.east},
+            {QStringLiteral("north"), job->requested_bounds.north}});
+    }
     result.insert(QStringLiteral("west"), job->grid.geometry.origin_x);
     result.insert(QStringLiteral("north"), job->grid.geometry.origin_y);
     result.insert(QStringLiteral("step_lon_deg"), job->grid.geometry.pixel_width);
@@ -1154,6 +1167,11 @@ void AnalysisService::restoreJobs()
         job->dataset = saved.value(QStringLiteral("dataset")).toString();
         job->state = saved.value(QStringLiteral("state")).toString();
         job->error = saved.value(QStringLiteral("error")).toString();
+        job->native_aligned = saved.value(QStringLiteral("grid_mode")).toString() == QStringLiteral("native");
+        const QJsonObject bounds = saved.value(QStringLiteral("requested_bounds")).toObject();
+        job->requested_bounds = {bounds.value(QStringLiteral("west")).toDouble(),
+            bounds.value(QStringLiteral("south")).toDouble(), bounds.value(QStringLiteral("east")).toDouble(),
+            bounds.value(QStringLiteral("north")).toDouble()};
         job->grid.columns = std::uint32_t(saved.value(QStringLiteral("columns")).toInt());
         job->grid.rows = std::uint32_t(saved.value(QStringLiteral("rows")).toInt());
         job->grid.geometry.origin_x = saved.value(QStringLiteral("west")).toDouble();
@@ -1266,10 +1284,26 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         writeManifest(job);
         const Clock::time_point fetch_started = Clock::now();
         TerrainFetchMetrics fetch_metrics;
+        if (job->native_aligned)
+        {
+            const Clock::time_point geometry_started = Clock::now();
+            const auto limit = std::min(this->config.maximum_cells,
+                this->config.max_active_terrain_cells == 0 ? this->config.maximum_cells
+                                                           : this->config.max_active_terrain_cells);
+            ElevationGrid geometry = resolveNativeTerrainGeometry(this->config.source,
+                job->requested_bounds, job->dataset, limit, job->cancelled);
+            {
+                QMutexLocker locker(&this->jobs_mutex);
+                job->grid = std::move(geometry);
+            }
+            record_stage(QStringLiteral("native_grid_resolution"), geometry_started);
+            if (!writeManifest(job))
+                throw std::runtime_error("Could not persist native grid metadata");
+        }
         ElevationGrid source = this->config.terrain_reader
             ? this->config.terrain_reader(job->grid, job->dataset, job->cancelled)
             : readTerrain(this->config.source, job->grid, job->dataset,
-                          job->cancelled, &fetch_metrics);
+                          job->cancelled, &fetch_metrics, job->native_aligned);
         record_stage(QStringLiteral("terrain_fetch"), fetch_started);
         if (!this->config.terrain_reader && fetch_metrics.patch_count > 0)
         {
@@ -1290,6 +1324,7 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         }
         const Clock::time_point validation_started = Clock::now();
         if (source.columns != job->grid.columns || source.rows != job->grid.rows ||
+            source.elevations_m.size() != std::uint64_t(source.columns) * source.rows ||
             source.geometry.origin_x != job->grid.geometry.origin_x ||
             source.geometry.origin_y != job->grid.geometry.origin_y ||
             source.geometry.pixel_width != job->grid.geometry.pixel_width ||
@@ -1440,12 +1475,17 @@ QString AnalysisService::submit(const AnalysisRequest &request, QString *error)
     if (dataset != this->config.dataset ||
         !std::isfinite(request.west) || !std::isfinite(request.south) ||
         !std::isfinite(request.east) || !std::isfinite(request.north) ||
-        !std::isfinite(request.resolution_m) ||
+        (!request.native_aligned && (!std::isfinite(request.resolution_m) ||
+            request.resolution_m < 30.0 || request.resolution_m > 5000.0)) ||
         request.west < -180 || request.east > 180 || request.west >= request.east ||
-        request.south < -85 || request.north > 85 || request.south >= request.north ||
-        request.resolution_m < 30.0 || request.resolution_m > 5000.0)
+        request.south < -85 || request.north > 85 || request.south >= request.north)
     {
         if (error != nullptr) *error = QStringLiteral("Invalid terrain dataset, bounds or resolution");
+        return {};
+    }
+    if (request.native_aligned && this->config.terrain_reader)
+    {
+        if (error != nullptr) *error = QStringLiteral("Native grids require the Map terrain adapter, not a custom terrain reader");
         return {};
     }
     if (request.breach_depressions &&
@@ -1464,13 +1504,14 @@ QString AnalysisService::submit(const AnalysisRequest &request, QString *error)
     constexpr double metres_per_degree = 111195.08;
     constexpr double radians_per_degree = 0.017453292519943295;
     const double latitude_radians = 0.5 * (request.north + request.south) * radians_per_degree;
-    const double columns_d = std::ceil((request.east - request.west) *
+    const double columns_d = request.native_aligned ? 0.0 : std::ceil((request.east - request.west) *
         metres_per_degree * std::cos(latitude_radians) / request.resolution_m);
-    const double rows_d = std::ceil((request.north - request.south) *
+    const double rows_d = request.native_aligned ? 0.0 : std::ceil((request.north - request.south) *
         metres_per_degree / request.resolution_m);
-    if (!std::isfinite(columns_d) || !std::isfinite(rows_d) ||
-        columns_d < 2 || rows_d < 2 || columns_d > 100000 || rows_d > 100000 ||
-        columns_d * rows_d > double(this->config.maximum_cells))
+    if (!request.native_aligned &&
+        (!std::isfinite(columns_d) || !std::isfinite(rows_d) ||
+         columns_d < 2 || rows_d < 2 || columns_d > 100000 || rows_d > 100000 ||
+         columns_d * rows_d > double(this->config.maximum_cells)))
     {
         if (error != nullptr) *error = QStringLiteral("Analysis exceeds configured cell limit or is too small");
         return {};
@@ -1480,7 +1521,8 @@ QString AnalysisService::submit(const AnalysisRequest &request, QString *error)
     // task that can never be dispatched. Zero means "use maximum_cells".
     const std::uint64_t active_cell_limit = this->config.max_active_terrain_cells == 0
         ? this->config.maximum_cells : this->config.max_active_terrain_cells;
-    if (std::uint64_t(columns_d) * std::uint64_t(rows_d) > active_cell_limit)
+    if (!request.native_aligned &&
+        std::uint64_t(columns_d) * std::uint64_t(rows_d) > active_cell_limit)
     {
         if (error != nullptr)
             *error = QStringLiteral("Terrain analysis exceeds active terrain cell budget (%1 cells)")
@@ -1512,6 +1554,8 @@ QString AnalysisService::submit(const AnalysisRequest &request, QString *error)
     const QSharedPointer<Job> job = QSharedPointer<Job>::create();
     job->id = id;
     job->dataset = dataset;
+    job->native_aligned = request.native_aligned;
+    job->requested_bounds = {request.west, request.south, request.east, request.north};
     job->grid.columns = std::uint32_t(columns_d);
     job->grid.rows = std::uint32_t(rows_d);
     job->grid.geometry.horizontal_crs = HorizontalCrs::Wgs84Geographic;
@@ -1519,8 +1563,11 @@ QString AnalysisService::submit(const AnalysisRequest &request, QString *error)
         ? VerticalDatum::Egm2008 : VerticalDatum::Unknown;
     job->grid.geometry.origin_x = request.west;
     job->grid.geometry.origin_y = request.north;
-    job->grid.geometry.pixel_width = (request.east - request.west) / columns_d;
-    job->grid.geometry.pixel_height = (request.north - request.south) / rows_d;
+    if (!request.native_aligned)
+    {
+        job->grid.geometry.pixel_width = (request.east - request.west) / columns_d;
+        job->grid.geometry.pixel_height = (request.north - request.south) / rows_d;
+    }
     job->options.fill_depressions = request.fill_depressions;
     job->options.breach_depressions = request.breach_depressions;
     job->options.maximum_breach_cut_depth_m = request.maximum_breach_cut_depth_m;
@@ -1571,7 +1618,12 @@ void AnalysisService::scheduleTerrainJobs()
             this->terrain_queue.dequeue();
             continue;
         }
-        const std::uint64_t cells = std::uint64_t(next->grid.columns) * next->grid.rows;
+        // Native dimensions are discovered on the worker, not inside HTTP
+        // submission. Reserve one full allowed job until completion so no
+        // asynchronous geometry discovery can exceed the shared cell budget.
+        const std::uint64_t cells = next->native_aligned
+            ? std::min(this->config.maximum_cells, cell_limit)
+            : std::uint64_t(next->grid.columns) * next->grid.rows;
         // FIFO: a large queued analysis cannot be bypassed indefinitely by
         // later small jobs. Wait for a running worker to release its cells.
         if (this->active_terrain_cells > cell_limit ||

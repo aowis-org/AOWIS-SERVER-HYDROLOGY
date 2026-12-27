@@ -45,12 +45,24 @@ struct TerrainFetchMetrics
     double slowest_request_ms = 0.0;
 };
 
+struct TerrainBounds
+{
+    double west = 0.0, south = 0.0, east = 0.0, north = 0.0;
+};
+
+// Probe Map's authoritative native grid, then align an entire analysis domain.
+// Returns geometry only; never allocates a full DEM. Worker-thread operation.
+ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
+    const TerrainBounds &bounds, const QString &dataset, std::uint64_t maximum_cells,
+    const std::atomic<bool> &cancel_requested);
+
 // Uses Map's bounded source-precision raster contract for either transport.
 // No direct Copernicus requests and no second DEM provider implementation.
 // The optional metrics are local to this invocation; they are not thread-shared.
 ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,
                           const QString &dataset, const std::atomic<bool> &cancel_requested,
-                          TerrainFetchMetrics *metrics = nullptr);
+                          TerrainFetchMetrics *metrics = nullptr,
+                          bool native_aligned = false);
 
 }
 #endif
