@@ -425,9 +425,11 @@ not establish a universally optimal worker/request setting.
 
 The repository's `tools/apply_patch.sh` accepts only
 `aowis-server-hydrology-*.zip` patches, with repository-relative paths and
-fresh extraction timestamps. This is a developer workflow, not an aspect of
-the Hydrology data model. The project archive excludes Git internals,
-ignored build products and its submodule source tree.
+fresh extraction timestamps. After successful application it automatically
+runs `tools/zip_hydrology.sh` to refresh `../hydrology.zip`. If packaging
+fails, the applied changes remain in the worktree and the command exits
+unsuccessfully. The project archive includes initialized submodule source
+trees but excludes Git internals and ignored build products.
 
 ### Durable primary analysis results
 

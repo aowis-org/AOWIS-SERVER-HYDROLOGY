@@ -60,7 +60,8 @@ class ZipHydrologyTest(unittest.TestCase):
         git(self.repo, "add", "tools/benchmark_map_http.py")
         git(self.repo, "commit", "-qm", "Make benchmark executable")
         shutil.copy2(SCRIPT, self.repo / "tools/zip_hydrology.sh")
-        git(self.repo, "add", "tools/zip_hydrology.sh")
+        shutil.copy2(SCRIPT.with_name("apply_patch.sh"), self.repo / "tools/apply_patch.sh")
+        git(self.repo, "add", "tools/zip_hydrology.sh", "tools/apply_patch.sh")
         git(self.repo, "commit", "-qm", "Include pack script")
         git(self.repo, "submodule", "add", "-q", str(module), "external/GeographicLib")
         git(self.repo, "commit", "-qam", "Include GeographicLib")
@@ -98,6 +99,32 @@ class ZipHydrologyTest(unittest.TestCase):
             self.assertNotIn(prefix + "ignored.log", names)
             self.assertFalse(any(part == ".git" for name in names for part in name.split("/")))
             self.assertTrue(bool(archive.getinfo(prefix + "tools/benchmark_map_http.py").external_attr >> 16 & 0o111))
+
+    def test_apply_patch_refreshes_source_archive(self):
+        base = Path(self.scratch.name)
+        destination = base / "hydrology.zip"
+        patch = base / "aowis-server-hydrology-fixture.zip"
+        prefix = "AOWIS-SERVER-HYDROLOGY/"
+        destination.write_bytes(b"old archive")
+        with ZipFile(patch, "w") as archive:
+            archive.writestr(prefix + "README.md", "updated")
+            archive.writestr(prefix + "new-file.cpp", "// new")
+        result = subprocess.run(["bash", str(self.repo / "tools/apply_patch.sh"),
+                                 str(patch)], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Refreshing hydrology.zip", result.stdout)
+        with ZipFile(destination) as archive:
+            self.assertEqual(archive.read(prefix + "README.md"), b"updated")
+            self.assertEqual(archive.read(prefix + "new-file.cpp"), b"// new")
+            self.assertIn(prefix + "external/GeographicLib/third_party/Nested/nested.txt",
+                          archive.namelist())
+        previous = destination.read_bytes()
+        with ZipFile(patch, "w") as archive:
+            archive.writestr("foreign-project/README.md", "invalid")
+        result = subprocess.run(["bash", str(self.repo / "tools/apply_patch.sh"),
+                                 str(patch)], cwd=self.repo, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(destination.read_bytes(), previous)
 
     def test_uninitialized_submodule_fails_without_overwriting_destination(self):
         destination = Path(self.scratch.name) / "packed.zip"

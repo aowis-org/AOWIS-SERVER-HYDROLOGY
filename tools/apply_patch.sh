@@ -105,3 +105,6 @@ with zipfile.ZipFile(archive_path) as archive:
         os.utime(directory, None)
 print(f'Applied {archive_path.name} ({len(files)} file(s)); refreshed timestamps.')
 PY
+
+printf 'Refreshing hydrology.zip...\n'
+bash "$project_root/tools/zip_hydrology.sh"
