@@ -105,19 +105,20 @@ scheduler and its configured concurrency. Every native patch must match
 the expected sample centres, dimensions, spacing and vertical datum before
 it is placed into the DEM. Source-grid spacing transitions or incompatible
 data fail the job, rather than silently resampling.
-A grid of C × R analysis cells requires (C+1) × (R+1) source samples.
-Each analysis cell matches a native rendered terrain quad; the NE–SW
-diagonal divides it into two triangles. Its representative elevation is
-(NW + 2 NE + 2 SW + SE)/6, their mean in raster coordinates. Missing
-corner data means a missing cell. No new DEM vertices are interpolated.
+All original samples bracketing the requested bounds are included. Each
+sample is the centre of one solver control volume; no corner averaging
+is performed. In particular, shallow pits must survive terrain acquisition.
 
 While `grid_ready` is false the native job's numeric grid fields are not
 usable. Once true, the existing job geometry fields describe the exact
-native analysis grid in the Hydrology convention: outer cell edges, with
-origin exactly at the northwestern source vertex. New jobs publish
-`grid_topology: "dem-vertex-quads"`; restored older native jobs retain their
-geometry and are identified as `dem-sample-centres`. Rerun old jobs rather
-than changing coordinates of their persisted rasters. The requested
+native analysis grid in the Hydrology convention: the northwestern outer
+cell edge is half a step northwest of the first DEM sample. The original
+sample locations coincide with the renderer's original mesh vertices.
+New jobs publish `grid_topology: "dem-sample-centres"`; older averaged
+`dem-vertex-quads` results remain readable without reinterpretation. Rerun
+those jobs. GUI visualization may aggregate corner result values per native
+terrain quad; this must not alter the solver's elevations, volumes or flow
+links. The requested
 envelope is also persisted as `requested_bounds`. While the geometry is
 being discovered, and through job completion, the scheduler conservatively
 reserves the smaller of the configured maximum cells and active cell budget;

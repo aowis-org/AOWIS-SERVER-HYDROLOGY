@@ -474,15 +474,14 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     }
     if (cancel_requested.load()) throw std::runtime_error("Job canceled");
 
-    // Grid indices relative to the authoritative probe centre. The native
-    // sample vertices are the corners of the overlapping terrain quads.
-    const auto first = [](double value) { return std::floor(value + 1e-8); };
-    const auto end = [](double value) { return std::ceil(value - 1e-8); };
-    const double x0 = first((bounds.west - native.first_lon) / native.dx);
-    const double x1 = end((bounds.east - native.first_lon) / native.dx);
-    const double y0 = first((native.first_lat - bounds.north) / native.dy);
-    const double y1 = end((native.first_lat - bounds.south) / native.dy);
-    const double cols = x1 - x0, rows = y1 - y0;
+    // Include every original sample vertex bracketing the requested domain.
+    // Hydrology's existing control-volume raster is centred on these
+    // samples; its outer edges lie half a step beyond the corner vertices.
+    const auto x=Detail::nativeSampleRange((bounds.west-native.first_lon)/native.dx,
+                                          (bounds.east-native.first_lon)/native.dx);
+    const auto y=Detail::nativeSampleRange((native.first_lat-bounds.north)/native.dy,
+                                          (native.first_lat-bounds.south)/native.dy);
+    const double cols=x.count(), rows=y.count();
     if (!(cols >= 2 && cols <= 100000 && rows >= 2 && rows <= 100000) ||
         cols * rows > double(maximum_cells))
         throw std::runtime_error("Native analysis exceeds configured cell limit or is too small");
@@ -493,13 +492,13 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     grid.geometry.vertical_datum = native.datum;
     grid.geometry.pixel_width = native.dx;
     grid.geometry.pixel_height = native.dy;
-    grid.geometry.origin_x = native.first_lon + x0 * native.dx;
-    grid.geometry.origin_y = native.first_lat - y0 * native.dy;
+    grid.geometry.origin_x = native.first_lon + (x.first-0.5) * native.dx;
+    grid.geometry.origin_y = native.first_lat - (y.first-0.5) * native.dy;
     validateRasterGeometry(grid.geometry, grid.columns, grid.rows);
     return grid;
 }
 
-static ElevationGrid readTerrainSamples(const SourceConfig &source, const ElevationGrid &geometry,
+ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,
                           const QString &dataset, const std::atomic<bool> &cancel_requested,
                           TerrainFetchMetrics *metrics, bool native_aligned)
 {
@@ -576,34 +575,6 @@ static ElevationGrid readTerrainSamples(const SourceConfig &source, const Elevat
     }
 #endif
     readRemoteTerrain(source, grid, dataset, cancel_requested, metrics, native_aligned);
-    return grid;
-}
-
-ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,
-                          const QString &dataset, const std::atomic<bool> &cancel_requested,
-                          TerrainFetchMetrics *metrics, bool native_aligned)
-{
-    if (!native_aligned)
-        return readTerrainSamples(source, geometry, dataset, cancel_requested, metrics, false);
-
-    // Fetch the original corner samples, including the eastern and southern
-    // vertex edges. The Map transport still addresses source sample centres;
-    // only this temporary acquisition geometry uses half-step footprints.
-    if (geometry.columns == 0 || geometry.rows == 0 ||
-        geometry.columns >= std::uint32_t(std::numeric_limits<int>::max()) ||
-        geometry.rows >= std::uint32_t(std::numeric_limits<int>::max()))
-        throw std::invalid_argument("Invalid native DEM cell dimensions");
-    ElevationGrid vertices;
-    vertices.columns = geometry.columns + 1;
-    vertices.rows = geometry.rows + 1;
-    vertices.geometry = geometry.geometry;
-    vertices.geometry.origin_x -= vertices.geometry.pixel_width * 0.5;
-    vertices.geometry.origin_y += vertices.geometry.pixel_height * 0.5;
-    auto grid = readTerrainSamples(source, vertices, dataset, cancel_requested, metrics, true);
-    Detail::nativeCellElevations(grid.elevations_m, geometry.columns, geometry.rows, cancel_requested);
-    grid.columns = geometry.columns;
-    grid.rows = geometry.rows;
-    grid.geometry = geometry.geometry;
     return grid;
 }
 

@@ -61,6 +61,9 @@ class MapFixture(http.server.BaseHTTPRequestHandler):
         values = [float(1000 - 10 * (y + (y0 + 200000 if native else 0))
                         - (x + (x0 - 32000 if native else 0)))
                   for y in range(rows) for x in range(columns)]
+        if native and getattr(self.server, "native_shallow_pit", False):
+            values = [0.9 if (x0+x,y0+y)==(32002,-200002) else float(x0+x-32000)
+                      for y in range(rows) for x in range(columns)]
         data = struct.pack("<" + "f" * len(values), *values)
         if native:
             metadata = json.dumps({
@@ -373,24 +376,64 @@ class HttpContractTests(unittest.TestCase):
         job = self.await_completed(created["id"])
         self.assertEqual(job["grid_mode"], "native")
         self.assertTrue(job["grid_ready"])
-        self.assertEqual(job["grid_topology"], "dem-vertex-quads")
+        self.assertEqual(job["grid_topology"], "dem-sample-centres")
         self.assertEqual(job["requested_bounds"]["west"], request["west"])
-        self.assertAlmostEqual(job["west"], 8.0, places=10)
-        self.assertAlmostEqual(job["north"], 50.001, places=10)
-        self.assertEqual((job["columns"], job["rows"]), (4, 4))
+        self.assertAlmostEqual(job["west"], 7.999875, places=10)
+        self.assertAlmostEqual(job["north"], 50.001125, places=10)
+        self.assertEqual((job["columns"], job["rows"]), (5, 5))
         self.assertAlmostEqual(job["step_lon_deg"], 0.00025)
         self.assertAlmostEqual(job["step_lat_deg"], 0.00025)
-        _, first = self.raster(job["id"], "elevation", 4, 4)
+        _, first = self.raster(job["id"], "elevation", 5, 5)
         shifted = self.expect_json(202, "POST", "/v1/jobs",
             dict(request, west=8.0003, east=8.0012))
         other = self.await_completed(shifted["id"])
         self.assertAlmostEqual(other["west"], job["west"] + job["step_lon_deg"], places=10)
-        _, second = self.raster(other["id"], "elevation", 4, 4)
-        a = struct.unpack("<16f", first)
-        b = struct.unpack("<16f", second)
-        self.assertEqual(a[0], 1034.5)
-        for row in range(4):
-            self.assertEqual(a[row * 4 + 1:row * 4 + 4], b[row * 4:row * 4 + 3])
+        _, second = self.raster(other["id"], "elevation", 5, 5)
+        a = struct.unpack("<25f", first)
+        b = struct.unpack("<25f", second)
+        self.assertEqual(a[0], 1040.0)
+        for row in range(5):
+            self.assertEqual(a[row * 5 + 1:row * 5 + 5], b[row * 5:row * 5 + 4])
+
+    def test_native_shallow_depression_survives(self):
+        self.map_server.native_shallow_pit = True
+        try:
+            request = {"west": 8.0001, "south": 50.0001, "east": 8.001,
+                       "north": 50.001, "grid_mode": "native"}
+            created = self.expect_json(202, "POST", "/v1/jobs", request)
+            job = self.await_completed(created["id"])
+            self.assertEqual((job["columns"], job["rows"]), (5, 5))
+            self.assertEqual(job["basin_count"], 1)
+            _, elevation = self.raster(job["id"], "elevation", 5, 5)
+            self.assertAlmostEqual(struct.unpack("<25f", elevation)[12], 0.9, places=6)
+            self.assertGreater(job["potential_fill_volume_m3"], 0)
+            path = f"/v1/jobs/{job['id']}/rainfall-scenarios"
+            rain = {"name": "Native pit", "geometry": {"type": "Polygon",
+                    "coordinates": [[[8.0001,50.0001],[8.001,50.0001],
+                    [8.001,50.001],[8.0001,50.001],[8.0001,50.0001]]]},
+                    "depth_mm": 20, "duration_seconds": 3600,
+                    "effective_runoff_fraction": 1.0}
+            scenario = self.expect_json(201, "POST", path, rain)
+            path += "/" + scenario["id"]
+            for product in ("redistribution", "inundation"):
+                endpoint = path + "/" + product
+                self.expect_json(202, "POST", endpoint)
+                deadline = time.monotonic() + 12
+                while time.monotonic() < deadline:
+                    status = self.expect_json(200, "GET", endpoint + "/status")
+                    if status["state"] in ("completed", "failed", "canceled"):
+                        break
+                    time.sleep(.025)
+                self.assertEqual(status["state"], "completed", status)
+            balance = self.expect_json(200, "GET", path + "/redistribution")
+            self.assertGreater(balance["basin_storage_m3"], 0)
+            self.assertTrue(status["depth_available"])
+            self.assertGreater(status["inundated_cells"], 0)
+            http, mime, depth = self.call("GET", path + "/inundation/depth?x=0&y=0&width=5&height=5")
+            self.assertEqual(http, 200)
+            self.assertGreater(struct.unpack("<25f", depth)[12], 0)
+        finally:
+            del self.map_server.native_shallow_pit
 
     def test_analysis_products_rainfall_and_restart(self):
         first = self.submit()

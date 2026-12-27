@@ -38,6 +38,34 @@ bool near(double left, double right)
 
 int main()
 {
+    // A native DEM vertex creates a shallow closed depression on a
+    // monotone slope. Averaging the terrain into its face quads erased it.
+    // Keep the original sample elevations for storage and routing.
+    const auto node_pit = grid(5, 5, {
+        0,1,2,3,4,
+        0,1,2,3,4,
+        0,1,0.9f,3,4,
+        0,1,2,3,4,
+        0,1,2,3,4
+    });
+    const auto node_basins=buildDepressionHierarchy(node_pit);
+    assert(node_basins.basins.size()==1);
+    std::vector<double> node_rain(25,0);
+    node_rain[12]=node_basins.basins[0].capacity_at_spill_m3*.5;
+    const auto node_balance=redistributeRunoff(node_pit,node_basins,node_rain);
+    const auto node_depth=reconstructStaticInundation(node_pit,node_basins,node_balance);
+    assert(node_depth.status==InundationStatus::Available);
+    assert(node_depth.depth_m[12]>0);
+    assert(near(node_depth.reconstructed_volume_m3,node_rain[12]));
+    auto averaged=grid(4,4,std::vector<float>(16));
+    for (int y=0;y<4;++y)
+        for (int x=0;x<4;++x) {
+            const int i=y*5+x;
+            const auto &z=node_pit.elevations_m;
+            averaged.elevations_m[y*4+x]=(z[i]+2*z[i+1]+2*z[i+5]+z[i+6])/6;
+        }
+    assert(buildDepressionHierarchy(averaged).basins.empty());
+
     const ElevationGrid single = grid(3, 3, {
         15, 15, 15,
         15, 10, 15,

@@ -53,7 +53,7 @@ struct AnalysisService::Job
     QString dataset;
     ElevationGrid grid;
     bool native_aligned = false;
-    QString native_grid_topology = QStringLiteral("dem-vertex-quads");
+    QString native_grid_topology = QStringLiteral("dem-sample-centres");
     TerrainBounds requested_bounds;
     AnalysisOptions options;
     std::uint64_t conditioned_cells = 0;

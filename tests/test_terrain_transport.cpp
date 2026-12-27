@@ -289,7 +289,7 @@ int main(int argc, char **argv)
         assert(prefixed.elevations_m == loaded.elevations_m);
     }
     // Native mode: a single probe discovers the Map lattice; irregular
-    // requested bounds yield original vertex quads and exact corner samples.
+    // requested bounds include original vertex samples without averaging.
     expected_path = QStringLiteral("/map/terrain/v1/native/grid");
     source.max_concurrent_requests = 4;
     const auto &g = geometry.geometry;
@@ -298,9 +298,9 @@ int main(int argc, char **argv)
         g.origin_y - 0.6 * g.pixel_height};
     const QString dataset = QStringLiteral("copernicus-glo30");
     const auto discovered = resolveNativeTerrainGeometry(source, bounds, dataset, 100, running);
-    assert(discovered.columns == 6 && discovered.rows == 4);
-    assert(std::abs(discovered.geometry.origin_x - (g.origin_x + 0.5 * g.pixel_width)) < 1e-12);
-    assert(std::abs(discovered.geometry.origin_y - (g.origin_y - 0.5 * g.pixel_height)) < 1e-12);
+    assert(discovered.columns == 7 && discovered.rows == 5);
+    assert(std::abs(discovered.geometry.origin_x - g.origin_x) < 1e-12);
+    assert(std::abs(discovered.geometry.origin_y - g.origin_y) < 1e-12);
     assert(discovered.geometry.pixel_width == g.pixel_width);
     assert(discovered.geometry.pixel_height == g.pixel_height);
     assert(discovered.geometry.vertical_datum == VerticalDatum::Egm2008);
@@ -314,16 +314,12 @@ int main(int argc, char **argv)
     assert(std::abs(shifted.geometry.origin_y - discovered.geometry.origin_y) < 1e-12);
     TerrainFetchMetrics native_metrics;
     const auto native_data = readTerrain(source, discovered, dataset, running, &native_metrics, true);
-    assert(native_data.elevations_m.size() == 24);
-    for (int row = 0; row < 4; ++row)
-        for (int col = 0; col < 6; ++col)
-            assert(native_data.elevations_m[std::size_t(row * 6 + col)] ==
-                1050.5f + row * 100.0f + col);
+    assert(native_data.elevations_m == loaded.elevations_m);
     assert(native_metrics.patch_count == 6);
     assert(native_metrics.response_bytes > 35 * sizeof(float));
 
     bool rejected = false;
-    try { (void)resolveNativeTerrainGeometry(source, bounds, dataset, 23, running); }
+    try { (void)resolveNativeTerrainGeometry(source, bounds, dataset, 34, running); }
     catch (const std::runtime_error &) { rejected = true; }
     assert(rejected);
     native_mismatch = true;
@@ -380,15 +376,15 @@ int main(int argc, char **argv)
                timer.elapsed() < 15000);
         assert(job.value(QStringLiteral("state")).toString() == QStringLiteral("completed"));
         assert(job.value(QStringLiteral("grid_ready")).toBool());
-        assert(job.value(QStringLiteral("grid_topology")).toString() == QStringLiteral("dem-vertex-quads"));
-        assert(job.value(QStringLiteral("columns")).toInt() == 6);
-        assert(job.value(QStringLiteral("rows")).toInt() == 4);
-        assert(std::abs(job.value(QStringLiteral("west")).toDouble() - (g.origin_x + 0.5 * g.pixel_width)) < 1e-12);
-        assert(std::abs(job.value(QStringLiteral("north")).toDouble() - (g.origin_y - 0.5 * g.pixel_height)) < 1e-12);
+        assert(job.value(QStringLiteral("grid_topology")).toString() == QStringLiteral("dem-sample-centres"));
+        assert(job.value(QStringLiteral("columns")).toInt() == 7);
+        assert(job.value(QStringLiteral("rows")).toInt() == 5);
+        assert(std::abs(job.value(QStringLiteral("west")).toDouble() - g.origin_x) < 1e-12);
+        assert(std::abs(job.value(QStringLiteral("north")).toDouble() - g.origin_y) < 1e-12);
         const QByteArray raster = service.rasterWindow(native_id, QStringLiteral("elevation"),
-            0, 0, 6, 4, &error);
-        assert(error.isEmpty() && raster.size() == 24 * 4);
-        for (int i = 0; i < 24; ++i)
+            0, 0, 7, 5, &error);
+        assert(error.isEmpty() && raster.size() == 35 * 4);
+        for (int i = 0; i < 35; ++i)
         {
             const quint32 bits = qFromLittleEndian<quint32>(raster.constData() + i * 4);
             float elevation;
@@ -397,7 +393,7 @@ int main(int argc, char **argv)
         }
         // Native geometry limits are checked after probing, before allocating
         // or reading the full-size DEM.
-        config.max_active_terrain_cells = 23;
+        config.max_active_terrain_cells = 34;
     }
     {
         AnalysisService limited(config);
@@ -420,7 +416,7 @@ int main(int argc, char **argv)
         assert(!limited.job(limited_id).value(QStringLiteral("grid_ready")).toBool());
         assert(limited.job(native_id).value(QStringLiteral("grid_mode")).toString() == QStringLiteral("native"));
         assert(limited.job(native_id).value(QStringLiteral("grid_ready")).toBool());
-        assert(limited.job(native_id).value(QStringLiteral("grid_topology")).toString() == QStringLiteral("dem-vertex-quads"));
+        assert(limited.job(native_id).value(QStringLiteral("grid_topology")).toString() == QStringLiteral("dem-sample-centres"));
     }
     // Never accept an unbounded number of requests from a malformed library
     // config, even when the caller bypasses the REST server INI parser.
