@@ -154,6 +154,7 @@ if(AOWIS_HYDROLOGY_BUILD_SERVICE)
         src/service/catchment_tasks.cpp
         src/service/coupled_simulation.cpp
         src/service/terrain_source.cpp
+        src/service/native_cell_elevations.h
         src/service/service_limits.h
     )
     add_library(AOWIS::HydrologyService ALIAS aowis-hydrology-service)
@@ -256,6 +257,11 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(aowis-hydrology-native-cell-elevations-test tests/test_native_cell_elevations.cpp)
+    target_compile_features(aowis-hydrology-native-cell-elevations-test PRIVATE cxx_std_20)
+    add_test(NAME aowis-hydrology-native-cell-elevations COMMAND aowis-hydrology-native-cell-elevations-test)
+    set_tests_properties(aowis-hydrology-native-cell-elevations PROPERTIES LABELS "hydrology;aowis")
+
     add_executable(aowis-hydrology-core-test tests/test_analysis.cpp)
     target_link_libraries(aowis-hydrology-core-test PRIVATE AOWIS::Hydrology)
     add_test(NAME aowis-hydrology-core COMMAND aowis-hydrology-core-test)

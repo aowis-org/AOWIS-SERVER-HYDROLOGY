@@ -50,13 +50,14 @@ struct TerrainBounds
     double west = 0.0, south = 0.0, east = 0.0, north = 0.0;
 };
 
-// Probe Map's authoritative native grid, then align an entire analysis domain.
+// Probe Map's authoritative native grid, then align the analysis edges to source vertices.
 // Returns geometry only; never allocates a full DEM. Worker-thread operation.
 ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     const TerrainBounds &bounds, const QString &dataset, std::uint64_t maximum_cells,
     const std::atomic<bool> &cancel_requested);
 
 // Uses Map's bounded source-precision raster contract for either transport.
+// Native mode returns one representative elevation per source vertex quad.
 // No direct Copernicus requests and no second DEM provider implementation.
 // The optional metrics are local to this invocation; they are not thread-shared.
 ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,

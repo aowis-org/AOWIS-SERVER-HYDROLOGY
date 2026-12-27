@@ -25,7 +25,7 @@ For a north-up UTM raster, physical edge lengths and area are approximated as pr
 
 ## Extents and downstream behavior
 
-Routing stays in the DEM's native grid, avoiding resampling. The grid boundary is a potential outlet; cropped analyses lack upstream or downstream context outside their bounds. The service must disclose that limitation; it is not equivalent to the user's selected rainfall polygon or desired downstream trace length.
+Native Map jobs route on the original DEM vertex quads, with a representative cell elevation derived from their two terrain triangles (see [integration](INTEGRATION.md)). Original DEM vertices are not resampled. The grid boundary is a potential outlet; cropped analyses lack upstream or downstream context outside their bounds. The service must disclose that limitation; it is not equivalent to the user's selected rainfall polygon or desired downstream trace length.
 
 The default REST job interface currently accepts geographic WGS84 bounds and requests native elevations from Map. **The HTTP job request remains geographic WGS84; the pure C++ analysis core also accepts UTM grids.** Arbitrary projected GeoTIFF inputs and independent analysis-domain policies are outside the present server contract.
 

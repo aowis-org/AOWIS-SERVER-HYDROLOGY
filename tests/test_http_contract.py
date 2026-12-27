@@ -373,22 +373,24 @@ class HttpContractTests(unittest.TestCase):
         job = self.await_completed(created["id"])
         self.assertEqual(job["grid_mode"], "native")
         self.assertTrue(job["grid_ready"])
+        self.assertEqual(job["grid_topology"], "dem-vertex-quads")
         self.assertEqual(job["requested_bounds"]["west"], request["west"])
-        self.assertAlmostEqual(job["west"], 7.999875, places=10)
-        self.assertAlmostEqual(job["north"], 50.001125, places=10)
-        self.assertEqual((job["columns"], job["rows"]), (5, 5))
+        self.assertAlmostEqual(job["west"], 8.0, places=10)
+        self.assertAlmostEqual(job["north"], 50.001, places=10)
+        self.assertEqual((job["columns"], job["rows"]), (4, 4))
         self.assertAlmostEqual(job["step_lon_deg"], 0.00025)
         self.assertAlmostEqual(job["step_lat_deg"], 0.00025)
-        _, first = self.raster(job["id"], "elevation", 5, 5)
+        _, first = self.raster(job["id"], "elevation", 4, 4)
         shifted = self.expect_json(202, "POST", "/v1/jobs",
             dict(request, west=8.0003, east=8.0012))
         other = self.await_completed(shifted["id"])
         self.assertAlmostEqual(other["west"], job["west"] + job["step_lon_deg"], places=10)
-        _, second = self.raster(other["id"], "elevation", 5, 5)
-        a = struct.unpack("<25f", first)
-        b = struct.unpack("<25f", second)
-        for row in range(5):
-            self.assertEqual(a[row * 5 + 1:row * 5 + 5], b[row * 5:row * 5 + 4])
+        _, second = self.raster(other["id"], "elevation", 4, 4)
+        a = struct.unpack("<16f", first)
+        b = struct.unpack("<16f", second)
+        self.assertEqual(a[0], 1034.5)
+        for row in range(4):
+            self.assertEqual(a[row * 4 + 1:row * 4 + 4], b[row * 4:row * 4 + 3])
 
     def test_analysis_products_rainfall_and_restart(self):
         first = self.submit()

@@ -53,6 +53,7 @@ struct AnalysisService::Job
     QString dataset;
     ElevationGrid grid;
     bool native_aligned = false;
+    QString native_grid_topology = QStringLiteral("dem-vertex-quads");
     TerrainBounds requested_bounds;
     AnalysisOptions options;
     std::uint64_t conditioned_cells = 0;
@@ -1087,6 +1088,7 @@ QJsonObject AnalysisService::jobJson(const QSharedPointer<Job> &job) const
         ? QStringLiteral("native") : QStringLiteral("requested"));
     if (job->native_aligned)
     {
+        result.insert(QStringLiteral("grid_topology"), job->native_grid_topology);
         result.insert(QStringLiteral("grid_ready"), job->grid.columns != 0 && job->grid.rows != 0);
         result.insert(QStringLiteral("requested_bounds"), QJsonObject{
             {QStringLiteral("west"), job->requested_bounds.west},
@@ -1168,6 +1170,8 @@ void AnalysisService::restoreJobs()
         job->state = saved.value(QStringLiteral("state")).toString();
         job->error = saved.value(QStringLiteral("error")).toString();
         job->native_aligned = saved.value(QStringLiteral("grid_mode")).toString() == QStringLiteral("native");
+        job->native_grid_topology = saved.value(QStringLiteral("grid_topology")).toString(
+            QStringLiteral("dem-sample-centres"));
         const QJsonObject bounds = saved.value(QStringLiteral("requested_bounds")).toObject();
         job->requested_bounds = {bounds.value(QStringLiteral("west")).toDouble(),
             bounds.value(QStringLiteral("south")).toDouble(), bounds.value(QStringLiteral("east")).toDouble(),

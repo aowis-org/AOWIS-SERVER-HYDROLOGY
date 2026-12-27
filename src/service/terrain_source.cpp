@@ -1,4 +1,5 @@
 #include <aowis/hydrology/terrain_source.h>
+#include "native_cell_elevations.h"
 
 #ifdef AOWIS_HYDROLOGY_LOCAL_MAP
 #include <aowis/map/terrain_data.h>
@@ -474,9 +475,9 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     if (cancel_requested.load()) throw std::runtime_error("Job canceled");
 
     // Grid indices relative to the authoritative probe centre. The native
-    // sample footprints overlapping the requested bounds are selected.
-    const auto first = [](double value) { return std::floor(value + 0.5 + 1e-8); };
-    const auto end = [](double value) { return std::ceil(value + 0.5 - 1e-8); };
+    // sample vertices are the corners of the overlapping terrain quads.
+    const auto first = [](double value) { return std::floor(value + 1e-8); };
+    const auto end = [](double value) { return std::ceil(value - 1e-8); };
     const double x0 = first((bounds.west - native.first_lon) / native.dx);
     const double x1 = end((bounds.east - native.first_lon) / native.dx);
     const double y0 = first((native.first_lat - bounds.north) / native.dy);
@@ -492,13 +493,13 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     grid.geometry.vertical_datum = native.datum;
     grid.geometry.pixel_width = native.dx;
     grid.geometry.pixel_height = native.dy;
-    grid.geometry.origin_x = native.first_lon + (x0 - 0.5) * native.dx;
-    grid.geometry.origin_y = native.first_lat - (y0 - 0.5) * native.dy;
+    grid.geometry.origin_x = native.first_lon + x0 * native.dx;
+    grid.geometry.origin_y = native.first_lat - y0 * native.dy;
     validateRasterGeometry(grid.geometry, grid.columns, grid.rows);
     return grid;
 }
 
-ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,
+static ElevationGrid readTerrainSamples(const SourceConfig &source, const ElevationGrid &geometry,
                           const QString &dataset, const std::atomic<bool> &cancel_requested,
                           TerrainFetchMetrics *metrics, bool native_aligned)
 {
@@ -575,6 +576,34 @@ ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geome
     }
 #endif
     readRemoteTerrain(source, grid, dataset, cancel_requested, metrics, native_aligned);
+    return grid;
+}
+
+ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,
+                          const QString &dataset, const std::atomic<bool> &cancel_requested,
+                          TerrainFetchMetrics *metrics, bool native_aligned)
+{
+    if (!native_aligned)
+        return readTerrainSamples(source, geometry, dataset, cancel_requested, metrics, false);
+
+    // Fetch the original corner samples, including the eastern and southern
+    // vertex edges. The Map transport still addresses source sample centres;
+    // only this temporary acquisition geometry uses half-step footprints.
+    if (geometry.columns == 0 || geometry.rows == 0 ||
+        geometry.columns >= std::uint32_t(std::numeric_limits<int>::max()) ||
+        geometry.rows >= std::uint32_t(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("Invalid native DEM cell dimensions");
+    ElevationGrid vertices;
+    vertices.columns = geometry.columns + 1;
+    vertices.rows = geometry.rows + 1;
+    vertices.geometry = geometry.geometry;
+    vertices.geometry.origin_x -= vertices.geometry.pixel_width * 0.5;
+    vertices.geometry.origin_y += vertices.geometry.pixel_height * 0.5;
+    auto grid = readTerrainSamples(source, vertices, dataset, cancel_requested, metrics, true);
+    Detail::nativeCellElevations(grid.elevations_m, geometry.columns, geometry.rows, cancel_requested);
+    grid.columns = geometry.columns;
+    grid.rows = geometry.rows;
+    grid.geometry = geometry.geometry;
     return grid;
 }
 

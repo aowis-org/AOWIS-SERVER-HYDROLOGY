@@ -326,11 +326,16 @@ curl -sS -X POST http://127.0.0.1:8123/v1/jobs \
 ```
 
 The worker discovers the native spacing and snaps the analysis bounds to its
-sample footprints, validates the configured cell budget, then fetches the
-original elevations in bounded native windows. The job reports `grid_ready`
+sample vertices, validates the configured cell budget, then fetches the
+original corner elevations in bounded native windows. One analysis cell is
+one native terrain quad (four original samples), with representative elevation
+equal to the mean of the two linear terrain triangles in raster coordinates. The job reports `grid_ready`
 once the exact geometry is known; use its published `west`, `north`, steps,
 columns and rows for all result coordinates. These are outer cell edges as
-before, not sample centres. The supplied rainfall polygon is unaffected.
+before, now coinciding with the original DEM vertices. New native jobs report
+`grid_topology: "dem-vertex-quads"`. Existing native jobs keep their original
+geometry (`dem-sample-centres`); rerun them for the new topology. The supplied
+rainfall polygon is unaffected.
 Requests without `grid_mode` (or with `grid_mode: "requested"`) retain the
 existing resolution-based behavior. Mixed native spacing must be split into
 separate uniform-grid analyses; no interpolation fallback is performed.
