@@ -156,13 +156,15 @@ class ServerConfigurationCliTests(unittest.TestCase):
             ("max_concurrent_heavy_queries=17", "max_concurrent_heavy_queries"),
             ("hierarchy_cache_basins=-1", "hierarchy_cache_basins"),
             ("hierarchy_cache_basins=100000001", "hierarchy_cache_basins"),
+            ("elevation_cache_gb=-1", "elevation_cache_gb"),
+            ("elevation_cache_gb=much", "elevation_cache_gb"),
         ):
             with self.subTest(setting=setting):
                 target.write_text("[server]\n" + setting + "\n", encoding="utf-8")
                 self.assertIn(key, self.run_cli("--config", target,
                                                "--check-config", success=False).stderr)
         target.write_text("[server]\nmax_concurrent_heavy_queries=16\n"
-                          "hierarchy_cache_basins=0\n", encoding="utf-8")
+                          "hierarchy_cache_basins=0\nelevation_cache_gb=2.5\n", encoding="utf-8")
         self.run_cli("--config", target, "--check-config")
 
     def test_remote_listen_requires_api_key(self):

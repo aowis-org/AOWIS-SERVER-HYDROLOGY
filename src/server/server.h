@@ -31,6 +31,7 @@ struct ServerConfig
     int http_keep_alive_timeout_s = 5;
     int max_concurrent_heavy_queries = 2;
     std::uint64_t hierarchy_cache_basins = 4000000;
+    std::uint64_t elevation_cache_bytes = 10000000000ULL;
     // When non-empty, every route except GET /status requires this key in an
     // "X-API-Key" header or as "Authorization: Bearer <key>".
     QByteArray api_key;

@@ -64,7 +64,8 @@ double glo30LongitudeStep(double latitude);
 // Probe Map's authoritative native grid, then include the original source vertices covering the analysis.
 // Returns geometry only; never allocates a full DEM. Worker-thread operation.
 // coarsening > 1 joins that many source samples per axis into one cell. The grid
-// then keeps to the source lattice and grows to whole cells.
+// then keeps to the source lattice and grows to whole cells, which are the same
+// ones for every request.
 ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     const TerrainBounds &bounds, const QString &dataset, std::uint64_t maximum_cells,
     const std::atomic<bool> &cancel_requested, std::uint32_t coarsening = 1);
@@ -74,8 +75,11 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
 // or with coarsening > 1 the mean of the samples of each cell.
 // Requests that fail for a passing reason are repeated a few times.
 // No direct Copernicus requests and no second DEM provider implementation.
+// The grid can come with elevations that are known already, NaN where not: then
+// Map is asked only for patches with missing cells. finished_fraction counts
+// those patches. Without elevations everything is fetched.
 // The optional metrics are local to this invocation; they are not thread-shared.
-ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,
+ElevationGrid readTerrain(const SourceConfig &source, ElevationGrid grid,
                           const QString &dataset, const std::atomic<bool> &cancel_requested,
                           TerrainFetchMetrics *metrics = nullptr,
                           bool native_aligned = false, std::uint32_t coarsening = 1,

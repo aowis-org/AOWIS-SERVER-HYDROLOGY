@@ -38,6 +38,10 @@ struct AnalysisOptions
     std::uint32_t maximum_breach_path_cells = 8;
     double maximum_breach_excavation_m3 = 100000.0;
     std::uint32_t maximum_breach_candidates = 2000;
+
+    // Rows are divided into this many bands that are calculated at the same
+    // time; 0 chooses by processor and grid size. Never changes the result.
+    std::uint32_t bands = 0;
 };
 
 // Cells are numbered with 32 bits in the large working arrays.
@@ -131,6 +135,11 @@ AnalysisResult analyze(const ElevationGrid &grid,
 CompactAnalysis analyzeCompact(ElevationGrid source,
                                const AnalysisOptions &options = {},
                                const std::atomic<bool> *cancel_requested = nullptr);
+
+// Analyzes result.source in place. The source is only read, so other threads
+// may read it at the same time, and it stays there if this throws.
+void analyzeCompact(CompactAnalysis &result, const AnalysisOptions &options = {},
+                    const std::atomic<bool> *cancel_requested = nullptr);
 
 // dryD8Downstream() with one byte per cell; see downstreamCell().
 std::vector<std::uint8_t> dryD8Directions(const ElevationGrid &grid,

@@ -33,7 +33,8 @@ double slowdown(Step step, double cells)
 
 double stepCells(Step step, const CalculationSize &size)
 {
-    return double(step == Step::FetchTerrain ? size.sourceSamples() : size.cells());
+    return step == Step::FetchTerrain ? double(size.sourceSamples()) * size.fetched_share
+                                      : double(size.cells());
 }
 
 #if defined(Q_OS_LINUX)
@@ -144,6 +145,7 @@ void CalculationSpeed::learn(const CalculationSize &size, const StepSeconds &sec
         if (!(working > 0.0)) continue;
         const Step step = Step(index);
         const double cells = stepCells(step, size);
+        if (!(cells > 0.0)) continue;
         const double rate = 1.0e9 * working / (cells * slowdown(step, double(size.cells())));
         const double weight = cells / (cells + LearningCells);
         this->rates[index] += weight * (rate - this->rates[index]);

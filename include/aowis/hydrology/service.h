@@ -28,6 +28,7 @@
 #include <functional>
 #include <future>
 #include <optional>
+#include <vector>
 
 namespace Aowis::Hydrology
 {
@@ -52,7 +53,12 @@ struct AnalysisRequest
     std::uint32_t native_coarsening = 1;
 };
 
-namespace Internal { class CalculationSpeed; }
+namespace Internal
+{
+class CalculationSpeed;
+class ElevationCache;
+struct StoredElevations;
+}
 struct CachedBasinHierarchy; // service-internal decoded hierarchy + UUID index
 
 // Used by standalone builds or tests to supply terrain without Map HTTP.
@@ -95,6 +101,9 @@ struct ServiceConfig
     // Decoded basin hierarchies (with a UUID index) kept in memory for
     // basin listing/lookup, bounded by the total number of cached basins.
     std::uint64_t hierarchy_cache_basins = 4000000;
+    // Disk space for elevations that no storm needs any more. They make it
+    // faster to calculate the same place again. Zero keeps none.
+    std::uint64_t elevation_cache_bytes = 10000000000ULL;
     TerrainReader terrain_reader; // optional; defaults to Map HTTP/in-process adapter
 };
 
@@ -340,8 +349,21 @@ private:
                       QString *error);
     // Completed analyses owned by storms whose terrain request equals the given one.
     QStringList stormTerrains(const QJsonObject &storm_terrain) const;
+    // The same for storms on the native grid that need a part of a completed
+    // analysis which is at most twice as large as theirs; smallest first.
+    QStringList enclosingStormTerrains(const AnalysisRequest &request,
+                                       std::uint64_t expected_cells) const;
+    // Elevations of completed analyses and of the cache.
+    std::vector<Internal::StoredElevations> storedElevations() const;
+    // Fills in what is stored of the terrain; the rest stays NaN.
+    std::uint64_t reuseElevations(const QSharedPointer<Job> &job, ElevationGrid &grid) const;
+    // About how much of the terrain is not stored yet, 0 to 1.
+    double missingShare(const AnalysisRequest &request) const;
+    // Whether the basins can be calculated during the rest of the analysis.
+    bool basinsAlongside(std::uint64_t cells) const;
     // Removes a finished storm-owned analysis. It disappears immediately; its
-    // files are deleted once the last reader or worker has let go of it.
+    // files are deleted once the last reader or worker has let go of it, except
+    // for the elevations, which move to the cache.
     void discardStormTerrain(const QString &id);
     void retireScenario(const QString &id, const QString &scenario_uuid);
     bool scenarioRetired(const QString &id, const QString &scenario_uuid) const;
@@ -366,6 +388,7 @@ private:
     QJsonObject stormEstimateJson(const QJsonObject &settings, const QString &reusable_terrain) const;
     QString reusableTerrainLocked(const QJsonObject &settings) const;
     void requireCapacity(const QJsonObject &settings, const QString &reusable_terrain) const;
+    void makeRoomForTerrain(const QJsonObject &settings) const;
     QJsonObject stormProgress(const StormRun &run, const QJsonObject &terrain) const;
     void setStormStage(const QSharedPointer<StormRun> &run, const QString &stage);
     void finishStorm(const QSharedPointer<StormRun> &run, const QJsonObject &result,
@@ -390,6 +413,8 @@ private:
 
     ServiceConfig config;
     std::unique_ptr<Internal::CalculationSpeed> calculation_speed;
+    // Shared with discarded analyses, which hand over their elevations.
+    std::shared_ptr<Internal::ElevationCache> elevation_cache;
     mutable QMutex jobs_mutex;
     // Reserve scenario slots before CPU work, including synchronous callers.
     mutable QMutex rainfall_creation_mutex;

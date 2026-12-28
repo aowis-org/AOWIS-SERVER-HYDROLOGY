@@ -1,5 +1,8 @@
 #include <aowis/hydrology/analysis.h>
 
+#include "parallel.h"
+#include "priority_flood.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,22 +20,6 @@ constexpr int NeighborDx[8] = {1, 1, 0, -1, -1, -1, 0, 1};
 constexpr int NeighborDy[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 
 constexpr std::uint8_t Unassigned = 254; // flat cell without a route yet
-
-struct FloodCell
-{
-    float elevation_m;
-    std::uint32_t index;
-};
-
-struct GreaterFloodCell
-{
-    bool operator()(const FloodCell &left, const FloodCell &right) const
-    {
-        if (left.elevation_m != right.elevation_m)
-            return left.elevation_m > right.elevation_m;
-        return left.index > right.index;
-    }
-};
 
 bool validCell(const ElevationGrid &grid, std::uint64_t index)
 {
@@ -59,76 +46,6 @@ void validateGrid(const ElevationGrid &grid)
         throw std::invalid_argument("Raster exceeds the 32-bit cell index range");
 }
 
-// Priority-Flood with a plain queue for cells inside depressions (Barnes et
-// al. 2014): only cells above the current water level need the ordered queue.
-std::vector<float> priorityFlood(const ElevationGrid &grid,
-                                 const std::vector<float> &source,
-                                 bool allow_holes,
-                                 const std::function<void()> &checkCancellation)
-{
-    const std::uint64_t count = std::uint64_t(grid.columns) * grid.rows;
-    std::vector<float> filled = source;
-    std::vector<std::uint8_t> visited(std::size_t(count), 0);
-    std::priority_queue<FloodCell, std::vector<FloodCell>, GreaterFloodCell> frontier;
-    for (std::uint64_t index = 0; index < count; ++index)
-    {
-        if ((index & 4095U) == 0) checkCancellation();
-        if (!std::isfinite(source[std::size_t(index)]))
-            continue;
-        const std::uint64_t x = index % grid.columns;
-        const std::uint64_t y = index / grid.columns;
-        bool boundary = x == 0 || y == 0 || x + 1 == grid.columns || y + 1 == grid.rows;
-        if (!boundary && allow_holes)
-        {
-            for (int direction = 0; direction < 8; ++direction)
-            {
-                std::uint64_t adjacent = 0;
-                if (neighbor(grid, index, direction, &adjacent) &&
-                    !std::isfinite(source[std::size_t(adjacent)]))
-                    boundary = true;
-            }
-        }
-        if (boundary)
-        {
-            visited[std::size_t(index)] = 1;
-            frontier.push({filled[std::size_t(index)], std::uint32_t(index)});
-        }
-    }
-    std::queue<FloodCell> below_water;
-    std::uint64_t steps = 0;
-    while (!frontier.empty() || !below_water.empty())
-    {
-        if ((++steps & 4095U) == 0) checkCancellation();
-        FloodCell current{};
-        if (!below_water.empty())
-        {
-            current = below_water.front();
-            below_water.pop();
-        }
-        else
-        {
-            current = frontier.top();
-            frontier.pop();
-        }
-        for (int direction = 0; direction < 8; ++direction)
-        {
-            std::uint64_t adjacent = 0;
-            if (!neighbor(grid, current.index, direction, &adjacent) ||
-                visited[std::size_t(adjacent)] ||
-                !std::isfinite(source[std::size_t(adjacent)]))
-                continue;
-            visited[std::size_t(adjacent)] = 1;
-            const float level = std::max(source[std::size_t(adjacent)], current.elevation_m);
-            filled[std::size_t(adjacent)] = level;
-            if (level > current.elevation_m)
-                frontier.push({level, std::uint32_t(adjacent)});
-            else
-                below_water.push({level, std::uint32_t(adjacent)});
-        }
-    }
-    return filled;
-}
-
 // Steepest-descent D8 links on the given routing surface. Seeds flat
 // routing from each cell that already has a strictly lower neighbor or an open
 // domain boundary; multi-source BFS then propagates routes through
@@ -136,72 +53,90 @@ std::vector<float> priorityFlood(const ElevationGrid &grid,
 // depression keeps one deterministic sink per connected flat component.
 // Shared by analyze() and dryD8Downstream() so both produce identical links.
 void routeD8(const ElevationGrid &grid, const std::vector<float> &surface,
-             bool reject_interior_nodata,
+             bool reject_interior_nodata, std::uint32_t bands,
              const std::function<void()> &checkCancellation,
              std::vector<std::uint8_t> &directions)
 {
     const std::uint64_t count = std::uint64_t(grid.columns) * grid.rows;
     directions.assign(std::size_t(count), NoDownstream);
-    std::array<double, 8> row_distances = {};
-    std::uint64_t cached_row = std::numeric_limits<std::uint64_t>::max();
-    std::vector<std::uint32_t> flat_seeds;
-    std::queue<std::uint64_t> flat_ready;
-    for (std::uint64_t index = 0; index < count; ++index)
+    const auto firstCell = [&grid, bands](std::uint32_t band)
     {
-        if ((index & 4095U) == 0) checkCancellation();
-        if (!validCell(grid, index))
-            continue;
-        const std::uint64_t row = index / grid.columns;
-        const std::uint64_t column = index % grid.columns;
-        if (row != cached_row)
+        return std::uint64_t(Internal::bandStart(band, bands, grid.rows)) * grid.columns;
+    };
+    Internal::inParallel(bands, [&](std::uint32_t band)
+    {
+        std::array<double, 8> row_distances = {};
+        std::uint64_t cached_row = std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t end = firstCell(band + 1);
+        for (std::uint64_t index = firstCell(band); index < end; ++index)
         {
-            cached_row = row;
+            if ((index & 4095U) == 0) checkCancellation();
+            if (!validCell(grid, index))
+                continue;
+            const std::uint64_t row = index / grid.columns;
+            const std::uint64_t column = index % grid.columns;
+            if (row != cached_row)
+            {
+                cached_row = row;
+                for (int direction = 0; direction < 8; ++direction)
+                    row_distances[std::size_t(direction)] = rasterRowNeighborDistanceM(
+                        grid.geometry, grid.columns, std::uint32_t(row),
+                        NeighborDx[direction], NeighborDy[direction]);
+            }
+            const double elevation = surface[std::size_t(index)];
+            double highest_gradient = 0.0;
+            std::uint8_t best = NoDownstream;
+            bool touches_open_boundary = column == 0 || row == 0 ||
+                column + 1 == grid.columns || row + 1 == grid.rows;
             for (int direction = 0; direction < 8; ++direction)
-                row_distances[std::size_t(direction)] = rasterRowNeighborDistanceM(
-                    grid.geometry, grid.columns, std::uint32_t(row),
-                    NeighborDx[direction], NeighborDy[direction]);
-        }
-        const double elevation = surface[std::size_t(index)];
-        double highest_gradient = 0.0;
-        std::uint8_t best = NoDownstream;
-        bool touches_open_boundary = column == 0 || row == 0 ||
-            column + 1 == grid.columns || row + 1 == grid.rows;
-        for (int direction = 0; direction < 8; ++direction)
-        {
-            std::uint64_t adjacent = 0;
-            if (!neighbor(grid, index, direction, &adjacent))
-                continue;
-            if (!validCell(grid, adjacent))
             {
-                if (!reject_interior_nodata)
-                    touches_open_boundary = true;
-                continue;
+                std::uint64_t adjacent = 0;
+                if (!neighbor(grid, index, direction, &adjacent))
+                    continue;
+                if (!validCell(grid, adjacent))
+                {
+                    if (!reject_interior_nodata)
+                        touches_open_boundary = true;
+                    continue;
+                }
+                const double gradient = (elevation - surface[std::size_t(adjacent)]) /
+                    row_distances[std::size_t(direction)];
+                if (gradient > highest_gradient)
+                {
+                    highest_gradient = gradient;
+                    best = std::uint8_t(direction);
+                }
             }
-            const double gradient = (elevation - surface[std::size_t(adjacent)]) /
-                row_distances[std::size_t(direction)];
-            if (gradient > highest_gradient)
-            {
-                highest_gradient = gradient;
-                best = std::uint8_t(direction);
-            }
+            directions[std::size_t(index)] =
+                best == NoDownstream && !touches_open_boundary ? Unassigned : best;
         }
-        directions[std::size_t(index)] =
-            best == NoDownstream && !touches_open_boundary ? Unassigned : best;
-    }
+    });
     // Only cells beside an unrouted cell of their own height can start a route.
-    for (std::uint64_t index = 0; index < count; ++index)
+    std::vector<std::vector<std::uint32_t>> band_seeds(bands);
+    Internal::inParallel(bands, [&](std::uint32_t band)
     {
-        if ((index & 4095U) == 0) checkCancellation();
-        if (directions[std::size_t(index)] != Unassigned) continue;
-        for (int direction = 0; direction < 8; ++direction)
+        const std::uint64_t end = firstCell(band + 1);
+        for (std::uint64_t index = firstCell(band); index < end; ++index)
         {
-            std::uint64_t adjacent = 0;
-            if (neighbor(grid, index, direction, &adjacent) && validCell(grid, adjacent) &&
-                directions[std::size_t(adjacent)] != Unassigned &&
-                surface[std::size_t(index)] == surface[std::size_t(adjacent)])
-                flat_seeds.push_back(std::uint32_t(adjacent));
+            if ((index & 4095U) == 0) checkCancellation();
+            if (directions[std::size_t(index)] != Unassigned) continue;
+            for (int direction = 0; direction < 8; ++direction)
+            {
+                std::uint64_t adjacent = 0;
+                if (neighbor(grid, index, direction, &adjacent) && validCell(grid, adjacent) &&
+                    directions[std::size_t(adjacent)] != Unassigned &&
+                    surface[std::size_t(index)] == surface[std::size_t(adjacent)])
+                    band_seeds[band].push_back(std::uint32_t(adjacent));
+            }
         }
+    });
+    std::vector<std::uint32_t> flat_seeds;
+    for (std::vector<std::uint32_t> &seeds : band_seeds)
+    {
+        flat_seeds.insert(flat_seeds.end(), seeds.begin(), seeds.end());
+        std::vector<std::uint32_t>().swap(seeds);
     }
+    std::queue<std::uint64_t> flat_ready;
     std::sort(flat_seeds.begin(), flat_seeds.end());
     flat_seeds.erase(std::unique(flat_seeds.begin(), flat_seeds.end()), flat_seeds.end());
     for (const std::uint32_t seed : flat_seeds) flat_ready.push(seed);
@@ -293,13 +228,13 @@ void carveConstrainedBreaches(const ElevationGrid &grid,
                              const std::vector<float> &original_fill,
                              const AnalysisOptions &options,
                              CompactAnalysis &result,
-                             const std::vector<double> &row_areas,
+                             const std::vector<double> &row_areas, std::uint32_t bands,
                              const std::function<void()> &checkCancellation)
 {
     // Only the dry D8 links of the source DEM are needed to find closed pits.
     // The interior NoData policy was already validated by analyze().
     std::vector<std::uint8_t> unfilled_directions;
-    routeD8(grid, grid.elevations_m, options.reject_interior_nodata,
+    routeD8(grid, grid.elevations_m, options.reject_interior_nodata, bands,
             checkCancellation, unfilled_directions);
     const std::uint32_t max_steps = options.maximum_breach_path_cells;
     const std::uint64_t count = std::uint64_t(grid.columns) * grid.rows;
@@ -424,12 +359,20 @@ void carveConstrainedBreaches(const ElevationGrid &grid,
 CompactAnalysis analyzeCompact(ElevationGrid source, const AnalysisOptions &options,
                                const std::atomic<bool> *cancel_requested)
 {
-    const std::function<void()> checkCancellation = cancellationCheck(cancel_requested);
-    checkCancellation();
-    validateGrid(source);
     CompactAnalysis result;
     result.source = std::move(source);
+    analyzeCompact(result, options, cancel_requested);
+    return result;
+}
+
+void analyzeCompact(CompactAnalysis &result, const AnalysisOptions &options,
+                    const std::atomic<bool> *cancel_requested)
+{
+    const std::function<void()> checkCancellation = cancellationCheck(cancel_requested);
+    checkCancellation();
     const ElevationGrid &grid = result.source;
+    validateGrid(grid);
+    const std::uint32_t bands = Internal::bandCount(options.bands, grid.columns, grid.rows);
     const std::uint64_t count = std::uint64_t(grid.columns) * grid.rows;
     // Geodesic cell areas are constant along a row and expensive (~2 us
     // each): evaluate once per row for accumulation and breach costs.
@@ -454,20 +397,21 @@ CompactAnalysis analyzeCompact(ElevationGrid source, const AnalysisOptions &opti
     // The diagnostic fill is always calculated from source elevation, never
     // from a breached or routed surface. That keeps physical storage metrics
     // comparable across all conditioning modes.
-    std::vector<float> filled = priorityFlood(grid, grid.elevations_m,
-                                              !options.reject_interior_nodata,
-                                              checkCancellation);
+    const auto fill = [&](const std::vector<float> &surface)
+    {
+        return Internal::priorityFlood(surface, grid.columns, grid.rows,
+            !options.reject_interior_nodata, bands, checkCancellation);
+    };
+    std::vector<float> filled = fill(grid.elevations_m);
     if (options.fill_depressions && !options.breach_depressions)
         result.conditioned_elevations_m = std::move(filled); // one surface serves both
     else
     {
         result.conditioned_elevations_m = grid.elevations_m;
         if (options.breach_depressions)
-            carveConstrainedBreaches(grid, filled, options, result, row_areas, checkCancellation);
+            carveConstrainedBreaches(grid, filled, options, result, row_areas, bands, checkCancellation);
         if (options.fill_depressions)
-            result.conditioned_elevations_m = priorityFlood(
-                grid, result.conditioned_elevations_m, !options.reject_interior_nodata,
-                checkCancellation);
+            result.conditioned_elevations_m = fill(result.conditioned_elevations_m);
         result.separate_filled_elevations_m = std::move(filled);
     }
 
@@ -500,7 +444,7 @@ CompactAnalysis analyzeCompact(ElevationGrid source, const AnalysisOptions &opti
         }
     }
 
-    routeD8(grid, result.conditioned_elevations_m, options.reject_interior_nodata,
+    routeD8(grid, result.conditioned_elevations_m, options.reject_interior_nodata, bands,
             checkCancellation, result.directions);
 
     result.upstream_cell_count.assign(std::size_t(count), 0);
@@ -547,7 +491,6 @@ CompactAnalysis analyzeCompact(ElevationGrid source, const AnalysisOptions &opti
     }
     if (processed_count != valid_count)
         throw std::runtime_error("Flow graph has a cycle (unexpected terrain-conditioning error)");
-    return result;
 }
 
 AnalysisResult analyze(const ElevationGrid &grid, const AnalysisOptions &options,
@@ -584,7 +527,8 @@ std::vector<std::uint8_t> dryD8Directions(const ElevationGrid &grid,
     if (reject_interior_nodata)
         rejectInteriorNoData(grid, checkCancellation);
     std::vector<std::uint8_t> directions;
-    routeD8(grid, grid.elevations_m, reject_interior_nodata, checkCancellation, directions);
+    routeD8(grid, grid.elevations_m, reject_interior_nodata,
+            Internal::bandCount(0, grid.columns, grid.rows), checkCancellation, directions);
     return directions;
 }
 

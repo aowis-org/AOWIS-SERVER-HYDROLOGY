@@ -10,6 +10,7 @@
 #include "calculation_estimate.h"
 #include "scenario_pin.h"
 #include "service_limits.h"
+#include "stored_elevations.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -193,6 +194,17 @@ double sum(const Internal::StepSeconds &seconds, std::size_t first = 0,
 double &secondsOf(Internal::StepSeconds &seconds, Internal::Step step)
 {
     return seconds[std::size_t(step)];
+}
+
+// The basins can be found during the other steps of the terrain analysis; then
+// only what is left of them afterwards counts.
+Internal::StepSeconds overlapped(Internal::StepSeconds seconds, bool basins_alongside)
+{
+    double &basins = secondsOf(seconds, Internal::Step::AnalyzeBasins);
+    if (basins_alongside)
+        basins = std::max(0.0, basins - secondsOf(seconds, Internal::Step::AnalyzeTerrain) -
+                                   secondsOf(seconds, Internal::Step::SaveTerrain));
+    return seconds;
 }
 
 QString gigabytes(double bytes)
@@ -665,8 +677,11 @@ bool AnalysisService::deleteStorm(const QString &storm_id, QString *error)
 
 QString AnalysisService::reusableTerrainLocked(const QJsonObject &settings) const
 {
-    for (const QString &id : stormTerrains(terrainIdentity(
-             terrainRequest(settings, this->config.dataset))))
+    const AnalysisRequest request = terrainRequest(settings, this->config.dataset);
+    // A larger terrain serves as well. Its edges are farther away from the
+    // storm, so the water is followed at least as far as in one of its own.
+    for (const QString &id : stormTerrains(terrainIdentity(request)) +
+                             enclosingStormTerrains(request, expectedSize(request).cells()))
         if (referencedScenariosLocked(id).size() < MaximumScenariosPerTerrain) return id;
     return {};
 }
@@ -676,7 +691,9 @@ QJsonObject AnalysisService::stormEstimateJson(const QJsonObject &settings,
 {
     const AnalysisRequest request = terrainRequest(settings, this->config.dataset);
     const double memory = freeMemoryBytes();
-    const double disk = Internal::availableDiskBytes(this->config.output_directory);
+    // The cache makes room when necessary.
+    const double disk_free = Internal::availableDiskBytes(this->config.output_directory);
+    const double disk = disk_free > 0.0 ? disk_free + double(this->elevation_cache->bytes()) : 0.0;
     const double maximum_cells = double(this->config.maximum_cells != 0
         ? this->config.maximum_cells : MaximumGridCells);
     // Why a grid cannot be calculated; empty if it can.
@@ -695,7 +712,9 @@ QJsonObject AnalysisService::stormEstimateJson(const QJsonObject &settings,
         size.columns = std::uint64_t(terrain.value(QStringLiteral("columns")).toDouble());
         size.rows = std::uint64_t(terrain.value(QStringLiteral("rows")).toDouble());
     }
-    Internal::StepSeconds seconds = this->calculation_speed->estimate(size);
+    else size.fetched_share = missingShare(request);
+    Internal::StepSeconds seconds = overlapped(this->calculation_speed->estimate(size),
+                                               basinsAlongside(size.cells()));
     if (!terrain.isEmpty())
         std::fill_n(seconds.begin(), std::size_t(Internal::Step::Rainfall), 0.0);
     const QString problem = obstacle(size.cells());
@@ -722,6 +741,7 @@ QJsonObject AnalysisService::stormEstimateJson(const QJsonObject &settings,
         {QStringLiteral("terrain_seconds"), secondsOf(seconds, Internal::Step::FetchTerrain)},
         {QStringLiteral("measured"), this->calculation_speed->measured()},
         {QStringLiteral("terrain_ready"), !terrain.isEmpty()},
+        {QStringLiteral("known_terrain_share"), terrain.isEmpty() ? 1.0 - size.fetched_share : 1.0},
         {QStringLiteral("memory_bytes"), Internal::requiredMemoryBytes(size.cells())},
         {QStringLiteral("memory_available_bytes"), memory > 0.0 ? QJsonValue(memory)
                                                                 : QJsonValue(QJsonValue::Null)},
@@ -773,6 +793,16 @@ void AnalysisService::requireCapacity(const QJsonObject &settings,
              memory ? QStringLiteral("memory") : QStringLiteral("disk space"),
              gigabytes(number(memory ? "memory_available_bytes" : "disk_available_bytes")))
         .toStdString());
+}
+
+void AnalysisService::makeRoomForTerrain(const QJsonObject &settings) const
+{
+    const double disk = Internal::availableDiskBytes(this->config.output_directory);
+    const double required = Internal::requiredDiskBytes(
+        expectedSize(terrainRequest(settings, this->config.dataset)).cells());
+    if (disk <= 0.0 || required <= disk) return;
+    const double cached = double(this->elevation_cache->bytes());
+    this->elevation_cache->shrinkTo(std::uint64_t(std::max(0.0, cached - (required - disk))));
 }
 
 QJsonObject AnalysisService::calculateStorm(const QString &storm_id, QString *error)
@@ -870,7 +900,9 @@ bool AnalysisService::prepareStormTerrain(const QSharedPointer<StormRun> &run)
             QMutexLocker locker(&this->storms_mutex);
             run->job_id = reusableTerrainLocked(run->settings);
             run->size = expectedSize(request);
-            run->expected = this->calculation_speed->estimate(run->size);
+            if (run->job_id.isEmpty()) run->size.fetched_share = missingShare(request);
+            run->expected = overlapped(this->calculation_speed->estimate(run->size),
+                                       basinsAlongside(run->size.cells()));
             if (!run->job_id.isEmpty())
                 std::fill_n(run->expected.begin(), std::size_t(Internal::Step::Rainfall), 0.0);
             else
@@ -918,6 +950,8 @@ void AnalysisService::learnSpeed(const QSharedPointer<StormRun> &run, bool new_t
     Internal::CalculationSize size = run->size;
     size.columns = std::uint64_t(terrain.value(QStringLiteral("columns")).toDouble());
     size.rows = std::uint64_t(terrain.value(QStringLiteral("rows")).toDouble());
+    size.fetched_share = 1.0 - terrain.value(QStringLiteral("terrain_fetch_details")).toObject()
+        .value(QStringLiteral("reused_cells")).toDouble() / double(std::max<std::uint64_t>(1, size.cells()));
     Internal::StepSeconds taken = run->taken;
     if (new_terrain)
     {
@@ -950,7 +984,9 @@ void AnalysisService::runStorm(const QSharedPointer<StormRun> &run)
         {
             // Memory or disk space can have become scarce while it was waiting.
             QMutexLocker locker(&this->storms_mutex);
-            requireCapacity(run->settings, reusableTerrainLocked(run->settings));
+            const QString terrain = reusableTerrainLocked(run->settings);
+            requireCapacity(run->settings, terrain);
+            if (terrain.isEmpty()) makeRoomForTerrain(run->settings);
         }
         const bool new_terrain = prepareStormTerrain(run);
         setStormStage(run, QStringLiteral("rainfall"));

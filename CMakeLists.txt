@@ -45,6 +45,9 @@ endif()
 
 add_library(aowis-hydrology-core STATIC
     src/core/analysis.cpp
+    src/core/parallel.h
+    src/core/priority_flood.h
+    src/core/priority_flood.cpp
     src/core/flow_network.cpp
     src/core/spatial_queries.cpp
     src/core/geometry.cpp
@@ -77,7 +80,8 @@ add_library(aowis-hydrology-core STATIC
 )
 add_library(AOWIS::Hydrology ALIAS aowis-hydrology-core)
 target_compile_features(aowis-hydrology-core PUBLIC cxx_std_20)
-target_link_libraries(aowis-hydrology-core PUBLIC ${AOWIS_HYDROLOGY_GEOGRAPHICLIB_TARGET})
+find_package(Threads REQUIRED)
+target_link_libraries(aowis-hydrology-core PUBLIC ${AOWIS_HYDROLOGY_GEOGRAPHICLIB_TARGET} Threads::Threads)
 target_include_directories(aowis-hydrology-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 # Local, analysis-grade DEM mosaics are independent of Map and Qt. Keep GDAL
@@ -156,6 +160,8 @@ if(AOWIS_HYDROLOGY_BUILD_SERVICE)
         src/service/storms.cpp
         src/service/calculation_estimate.h
         src/service/calculation_estimate.cpp
+        src/service/stored_elevations.h
+        src/service/stored_elevations.cpp
         src/service/terrain_source.cpp
         src/service/native_cell_elevations.h
         src/service/service_limits.h
@@ -185,7 +191,6 @@ if(AOWIS_HYDROLOGY_BUILD_SERVER)
     if(NOT EXISTS "${AOWIS_HYDROLOGY_HTTPLIB_SOURCE}/httplib.h")
         message(FATAL_ERROR "cpp-httplib is missing. Run ./tools/setup_cpp_httplib.sh before configuring the server")
     endif()
-    find_package(Threads REQUIRED)
     add_executable(aowis-server-hydrology
         src/server/main.cpp
         src/server/server.cpp

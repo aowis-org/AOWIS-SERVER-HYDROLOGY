@@ -154,6 +154,7 @@ space of the server. `GET /v1/storms/{id}/estimate` tells before a calculation:
 {
   "columns": 12962, "rows": 12961, "cells": 168000482, "cell_size_m": 30.9,
   "seconds": 154.0, "terrain_seconds": 122.8, "measured": true, "terrain_ready": false,
+  "known_terrain_share": 0.4,
   "memory_bytes": 4435121396, "memory_available_bytes": 16353546240,
   "disk_bytes": 9408026992, "disk_available_bytes": 61000000000,
   "maximum_cells": 628000000, "feasible": true, "obstacle": "",
@@ -167,6 +168,9 @@ space of the server. `GET /v1/storms/{id}/estimate` tells before a calculation:
   have yet can take longer than expected.
 - `terrain_ready` means that the terrain analysis exists already and only the rain is
   calculated.
+- `known_terrain_share` is about how much of the elevations is stored already, 0 to 1.
+  `seconds` counts only the rest as downloads.
+- `disk_available_bytes` includes the space the elevation cache can give up.
 - `memory_available_bytes` and `disk_available_bytes` are `null` where the operating
   system does not tell.
 - When `feasible` is false, `obstacle` is `cells` (`max_cells` in the configuration),
@@ -174,7 +178,7 @@ space of the server. `GET /v1/storms/{id}/estimate` tells before a calculation:
   or `null`. Starting the calculation then answers 409, before any terrain is fetched.
 - 400 means that the storm has no area.
 
-A calculation needs about 26 bytes of memory and 56 bytes of disk space per cell. At
+A calculation needs at least 26 bytes of memory and 56 bytes of disk space per cell. At
 30 m, 16 GB of free memory are enough for some 500 million cells or 300,000 km² in
 Central Europe; a coarsening of 3 takes a ninth of the cells. Coarser cells average
 the terrain, so narrow valleys, dams and streets disappear.
@@ -213,20 +217,51 @@ GET /v1/jobs/{job_id}/rainfall-scenarios/{scenario_id}/inundation/depth?...
   downloaded, the remaining requests answer 404 or 409. Read the storm again and
   start over with its new result.
 
+## Reusing terrain
+
+What a changed storm needs again depends on the change:
+
+| Change | Elevations | Terrain analysis | Rain |
+| --- | --- | --- | --- |
+| Rain, runoff, duplicating, same bounding box | – | – | calculated |
+| Smaller or moved, inside a terrain at most twice as large | – | – | calculated |
+| Larger or moved beyond it | only the new part is fetched | calculated | calculated |
+| Other `grid_coarsening` | fetched | calculated | calculated |
+
+- **Results are the same as without reuse.** Contributing area, basins and ponds in the
+  old part change when water from the new part reaches it, so they are always calculated
+  for the whole new terrain, on all processor cores.
+- In a larger terrain than its own a storm's water is followed farther. Close to the
+  edge of the smaller terrain the result can therefore differ from a storm that never
+  had the larger one.
+- Elevations come from every completed analysis on the native grid, also of other storms
+  and from before this feature, and from `elevation-cache`. Each file is compared
+  with its SHA-256 once before it is used. The spacing of the samples has to be the same:
+  an area that is extended across 50°, 60°, 70° or 80° towards the equator is fetched anew.
+- Coarser cells begin at multiples of their size, so that larger areas have the same
+  cells. Those of storms calculated before this feature can lie differently; their next
+  enlargement fetches everything once.
+- With `"grid_mode": "requested"` the cells depend on the area; nothing but the same
+  terrain is reused.
+- The cache takes the elevations of removed and canceled analyses unless another analysis
+  has them. It is limited by `elevation_cache_gb` in the configuration (default 10 GB, 0
+  for none), drops what was used longest ago, and makes room when a calculation needs
+  the disk space. The folder can be deleted while the server is stopped, for example
+  after the terrain data of Map was replaced.
+
 ## Files and cleanup
 
 ```text
 <output_directory>/storms/<storm-id>.json      settings, state and result reference
 <output_directory>/<job-id>/                   terrain and rainfall-scenarios/
+<output_directory>/elevation-cache/            elevations of removed analyses
 ```
 
-Storms whose area leads to the same terrain request share one terrain analysis:
-changing the rain or duplicating a storm needs no new terrain. A shape with a
-different bounding box does. An analysis takes up to 64 storm results; further
-storms get another one.
+An analysis takes up to 64 storm results; further storms get another one.
 
 Files are removed as soon as no storm needs them: the old result when a new one is
-saved, everything when the last storm using it is deleted. A read or calculation
+saved, everything when the last storm using it is deleted. Only the elevations move to
+the cache. A read or calculation
 that is still using them finishes first. A finished terrain is kept when a later
 stage fails, so that the next attempt can use it. Leftovers of a killed server are
 removed on the next start, unless a storm file cannot be read.

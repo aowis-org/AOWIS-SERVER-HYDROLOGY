@@ -207,6 +207,7 @@ http_write_timeout_s=30
 http_keep_alive_timeout_s=5
 max_concurrent_heavy_queries=2
 hierarchy_cache_basins=4000000
+elevation_cache_gb=10
 api_key=
 allow_unauthenticated_remote=false
 
@@ -275,6 +276,10 @@ rainfall tasks wait for the same slots. Decoded basin hierarchies with their
 UUID index are cached up to `hierarchy_cache_basins` basins in total (0
 disables the cache), so basin paging and lookups no longer decode the archive
 or compute one UUID per basin on every request.
+
+`elevation_cache_gb` (default 10, 0 for none) limits the disk space for elevations of
+terrain analyses that no storm needs any more, see
+[reusing terrain](docs/SAVED_STORMS.md#reusing-terrain).
 
 **Authentication:** with `api_key` set (16–256 printable ASCII characters),
 every route except `GET /status` requires `X-API-Key: <key>` or

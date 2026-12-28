@@ -133,9 +133,9 @@ class RegionalStormTests(unittest.TestCase):
         self.addCleanup(self.stop_server)
         self.start_server()
 
-    def write_config(self, server_lines):
+    def write_config(self, server_lines, output="analyses"):
         self.config.write_text(
-            f"[server]\nlisten_address=127.0.0.1\nport={self.port}\noutput_directory=analyses\n"
+            f"[server]\nlisten_address=127.0.0.1\nport={self.port}\noutput_directory={output}\n"
             f"{server_lines}[terrain]\ndataset=copernicus-glo30\n"
             f"map_url=http://127.0.0.1:{self.map_server.server_port}/\n"
             "patch_size=32\nmax_concurrent_requests=4\n", encoding="utf-8")
@@ -273,6 +273,119 @@ class RegionalStormTests(unittest.TestCase):
         for bad in (0, 65, 1.5, "2"):
             self.json(400, "PATCH", path, {"grid_coarsening": bad})
         self.json(400, "PATCH", path, {"grid_mode": "requested", "grid_coarsening": 2})
+
+    def calculate(self, path):
+        """The finished storm and the number of requests it took."""
+        before = len(self.map_server.requests)
+        self.json(202, "POST", path + "/calculation")
+        storm, _progress = self.finish(path)
+        return storm, len(self.map_server.requests) - before
+
+    def restart(self, server_lines="", output="analyses"):
+        self.stop_server()
+        self.write_config(server_lines, output)
+        self.start_server()
+
+    def files(self, storm, output="analyses"):
+        """Every raster of a result, and its basins."""
+        terrain = self.root / output / storm["result"]["job_id"]
+        scenario = terrain / "rainfall-scenarios" / storm["result"]["scenario_id"]
+        files = {path.name: path.read_bytes() for path in (*terrain.iterdir(), *scenario.iterdir())
+                 if path.suffix in (".f32", ".f64", ".u64", ".i64") or path.name == "basins.aowbin"}
+        self.assertEqual(len(files), 11, sorted(files))
+        return files
+
+    def polygon(self, west, south, east, north):
+        return {"type": "Polygon", "coordinates": [[[west, south], [east, south], [east, north],
+                                                    [west, north], [west, south]]]}
+
+    def assert_same_files(self, actual, expected):
+        self.assertEqual(sorted(actual), sorted(expected))
+        for name in actual:
+            self.assertTrue(actual[name] == expected[name], name + " differs")
+
+    def test_enlarged_storm_equals_a_new_one(self):
+        # To every side, across the change of spacing and farther into the sea.
+        larger = (COAST - 0.007, 49.978, COAST + 0.051, 50.019)
+        moved = (COAST + 0.02, 49.985, COAST + 0.07, 50.025)
+        for coarsening in (1, 3):
+            with self.subTest(coarsening=coarsening):
+                self.restart(output=f"grown-{coarsening}")
+                path = self.coastal_storm(grid_coarsening=coarsening)
+                self.calculate(path)
+                results, requests = [], []
+                for area in (larger, moved):
+                    self.json(200, "PATCH", path, {"geometry": self.polygon(*area)})
+                    estimate = self.json(200, "GET", path + "/estimate")
+                    self.assertFalse(estimate["terrain_ready"])
+                    self.assertTrue(0.1 < estimate["known_terrain_share"] < 0.9, estimate)
+                    storm, count = self.calculate(path)
+                    job = self.json(200, "GET", f"/v1/jobs/{storm['result']['job_id']}")
+                    self.assertGreater(job["terrain_fetch_details"]["reused_cells"], 0)
+                    results.append(self.files(storm, f"grown-{coarsening}"))
+                    requests.append(count)
+                for index, area in enumerate((larger, moved)):
+                    self.restart(output=f"new-{coarsening}-{index}")
+                    storm, count = self.calculate(self.storm(*area, grid_coarsening=coarsening))
+                    self.assert_same_files(results[index],
+                                           self.files(storm, f"new-{coarsening}-{index}"))
+                    self.assertLess(requests[index], count)
+
+    def test_smaller_area_inside_calculated_terrain(self):
+        path = self.storm(8.1, 49.1, 8.15, 49.15)
+        whole, _count = self.calculate(path)
+        self.json(200, "PATCH", path, {"geometry": self.polygon(8.105, 49.105, 8.145, 49.145)})
+        self.assertTrue(self.json(200, "GET", path + "/estimate")["terrain_ready"])
+        smaller, count = self.calculate(path)
+        self.assertEqual(count, 0)
+        self.assertEqual(smaller["result"]["job_id"], whole["result"]["job_id"])
+        # A much smaller one gets its own terrain, but needs no elevations.
+        tiny = (8.12, 49.12, 8.13, 49.13)
+        self.json(200, "PATCH", path, {"geometry": self.polygon(*tiny)})
+        estimate = self.json(200, "GET", path + "/estimate")
+        self.assertEqual((estimate["terrain_ready"], estimate["known_terrain_share"]), (False, 1))
+        storm, count = self.calculate(path)
+        self.assertEqual(count, 1)  # where the samples lie
+        self.assertNotEqual(storm["result"]["job_id"], whole["result"]["job_id"])
+        files = self.files(storm)
+        # The large terrain is gone, its elevations are not.
+        self.assertFalse((self.root / "analyses" / whole["result"]["job_id"]).exists())
+        self.assertEqual(len(list((self.root / "analyses/elevation-cache").glob("*.f32"))), 1)
+        self.restart(output="new")
+        self.assert_same_files(files, self.files(self.calculate(self.storm(*tiny))[0], "new"))
+
+    def test_elevations_outlive_their_storm(self):
+        area = (8.1, 49.1, 8.13, 49.13)
+        cache = self.root / "analyses/elevation-cache"
+        path = self.storm(*area)
+        storm, first_count = self.calculate(path)
+        files = self.files(storm)
+        self.json(200, "DELETE", path)
+        self.assertEqual(len(list(cache.iterdir())), 2)
+        self.restart()
+        path = self.storm(*area)
+        storm, count = self.calculate(path)
+        self.assertEqual(count, 1)
+        self.assert_same_files(self.files(storm), files)
+        # Deleting it again adds nothing: the same elevations are there.
+        self.json(200, "DELETE", path)
+        self.assertEqual(len(list(cache.iterdir())), 2)
+        # A damaged file is noticed and fetched again.
+        self.stop_server()
+        raster = next(cache.glob("*.f32"))
+        data = bytearray(raster.read_bytes())
+        data[len(data) // 2] ^= 1
+        raster.write_bytes(data)
+        self.start_server()
+        path = self.storm(*area)
+        storm, count = self.calculate(path)
+        self.assertEqual(count, first_count)
+        self.assert_same_files(self.files(storm), files)
+        # Without a cache nothing stays.
+        self.restart("elevation_cache_gb=0\n")
+        self.assertEqual(list(cache.iterdir()), [])
+        self.json(200, "DELETE", path)
+        self.assertEqual(list(cache.iterdir()), [])
 
     def test_abort_while_fetching(self):
         path = self.coastal_storm()

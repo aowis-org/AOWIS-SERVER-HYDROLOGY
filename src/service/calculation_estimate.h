@@ -25,6 +25,8 @@ struct CalculationSize
     std::uint64_t rows = 0;
     // Source samples joined into one cell, per axis.
     std::uint32_t coarsening = 1;
+    // How much of the samples Map has to deliver, 0 to 1.
+    double fetched_share = 1.0;
     std::uint64_t cells() const { return this->columns * this->rows; }
     std::uint64_t sourceSamples() const
     {
@@ -34,6 +36,8 @@ struct CalculationSize
 
 // Peak of the terrain analysis, the most demanding step, with a reserve.
 inline constexpr double MemoryBytesPerCell = 26.0;
+// What finding the basins at the same time adds to it.
+inline constexpr double BasinMemoryBytesPerCell = 20.0;
 // All rasters of a terrain analysis and one rainfall scenario.
 inline constexpr double DiskBytesPerCell = 56.0;
 inline constexpr double FixedMemoryBytes = 64.0 * 1024 * 1024;
@@ -64,7 +68,7 @@ private:
     bool learned = false;
     // Nanoseconds per cell of a grid with ReferenceCells; for fetching, per
     // source sample.
-    StepSeconds rates {400.0, 230.0, 150.0, 110.0, 80.0, 90.0, 50.0};
+    StepSeconds rates {400.0, 110.0, 80.0, 110.0, 70.0, 80.0, 50.0};
 };
 } // namespace Aowis::Hydrology::Internal
 

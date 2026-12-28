@@ -8,6 +8,7 @@
 #include "calculation_estimate.h"
 #include "scenario_pin.h"
 #include "service_limits.h"
+#include "stored_elevations.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -37,6 +38,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -88,11 +90,31 @@ struct AnalysisService::Job
     QJsonObject storm_terrain;
     // Set when a discarded analysis is waiting for its last user.
     QString discarded_directory;
+    // Where its elevations go then; empty to delete them as well.
+    std::shared_ptr<Internal::ElevationCache> elevation_heir;
+
+    // Requires jobs_mutex, or that nobody else has the job.
+    Internal::StoredElevations elevations(const QString &directory) const
+    {
+        const QString name = QStringLiteral("elevation.f32");
+        Internal::StoredElevations stored;
+        stored.path = QDir(directory).filePath(name);
+        stored.sha256 = this->artifact_integrity.value(name).toObject()
+            .value(QStringLiteral("sha256")).toString();
+        stored.dataset = this->dataset;
+        stored.grid.columns = this->grid.columns;
+        stored.grid.rows = this->grid.rows;
+        stored.grid.geometry = this->grid.geometry;
+        stored.coarsening = this->native_coarsening;
+        stored.has_filled_sea = this->sea_cells != 0;
+        return stored;
+    }
 
     ~Job()
     {
-        if (!this->discarded_directory.isEmpty())
-            QDir(this->discarded_directory).removeRecursively();
+        if (this->discarded_directory.isEmpty()) return;
+        if (this->elevation_heir) this->elevation_heir->adopt(elevations(this->discarded_directory));
+        QDir(this->discarded_directory).removeRecursively();
     }
 };
 
@@ -282,6 +304,18 @@ QString writeRaster(const QString &path, const std::vector<T> &values,
 {
     return writeRaster<T>(path, values.size(),
         [&values](std::uint64_t cell) { return values[std::size_t(cell)]; }, cancel_requested);
+}
+
+// GLO-30 has its own longitude spacing for each zone of latitude, and the finest
+// one within an analysis applies to all of it.
+bool sameGlo30Spacing(const TerrainBounds &bounds, const AnalysisRequest &request)
+{
+    const auto finest = [](double south, double north)
+    {
+        return glo30LongitudeStep(south <= 0.0 && north >= 0.0 ? 0.0
+            : std::min(std::abs(south), std::abs(north)));
+    };
+    return finest(bounds.south, bounds.north) == finest(request.south, request.north);
 }
 
 // The GLO-30 dataset has no tiles for open sea. A gap is filled with the sea
@@ -1082,6 +1116,9 @@ bool AnalysisService::initialize(QString *error)
     this->initialized = true;
     this->calculation_speed->load(QDir(this->config.output_directory).filePath(
         QStringLiteral("calculation-speed.json")));
+    this->elevation_cache = std::make_shared<Internal::ElevationCache>(
+        QDir(this->config.output_directory).filePath(QStringLiteral("elevation-cache")),
+        this->config.elevation_cache_bytes);
     this->heavy_query_slots.release(this->config.max_concurrent_heavy_queries);
     restoreJobs();
     restoreStorms();
@@ -1521,15 +1558,23 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
             if (!writeManifest(job))
                 throw std::runtime_error("Could not persist native grid metadata");
         }
-        ElevationGrid source = this->config.terrain_reader
-            ? this->config.terrain_reader(job->grid, job->dataset, job->cancelled)
-            : readTerrain(this->config.source, job->grid, job->dataset,
-                          job->cancelled, &fetch_metrics, job->native_aligned,
-                          job->native_coarsening, &job->fetched_fraction);
+        ElevationGrid source;
+        std::uint64_t reused_cells = 0;
+        if (this->config.terrain_reader)
+            source = this->config.terrain_reader(job->grid, job->dataset, job->cancelled);
+        else
+        {
+            source = job->grid;
+            if (job->native_aligned) reused_cells = reuseElevations(job, source);
+            source = readTerrain(this->config.source, std::move(source), job->dataset,
+                                 job->cancelled, &fetch_metrics, job->native_aligned,
+                                 job->native_coarsening, &job->fetched_fraction);
+        }
         record_stage(QStringLiteral("terrain_fetch"), fetch_started);
-        if (!this->config.terrain_reader && fetch_metrics.patch_count > 0)
+        if (!this->config.terrain_reader && (fetch_metrics.patch_count > 0 || reused_cells > 0))
         {
             const QJsonObject details{
+                {QStringLiteral("reused_cells"), double(reused_cells)},
                 {QStringLiteral("transport"), fetch_metrics.transport},
                 {QStringLiteral("patch_count"), double(fetch_metrics.patch_count)},
                 {QStringLiteral("response_bytes"), double(fetch_metrics.response_bytes)},
@@ -1590,7 +1635,47 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         writeManifest(job);
         const Clock::time_point analysis_started = Clock::now();
         const std::uint64_t cells = source.elevations_m.size();
-        CompactAnalysis result = analyzeCompact(std::move(source), job->options, &job->cancelled);
+        const QDir folder(jobDirectory(job->id));
+        CompactAnalysis result;
+        result.source = std::move(source);
+        // Encoding and hashing take most of the time, so the files are written
+        // side by side. Every future waits for its work, also when another one
+        // fails; result must outlive them.
+        std::vector<std::future<void>> files;
+        const auto save = [this, &job, &folder, &files, cells]<typename T>(
+            const QString &name, T, const auto &value)
+        {
+            files.push_back(std::async(std::launch::async, [this, &job, &folder, cells, name, value]()
+            {
+                const QString sha256 = writeRaster<T>(folder.filePath(name), cells, value,
+                                                      &job->cancelled);
+                QMutexLocker locker(&this->jobs_mutex);
+                job->artifact_integrity.insert(name, artifactRecord(cells * sizeof(T), sha256));
+            }));
+        };
+        const CompactAnalysis &saved = result;
+        // First, so that the elevations are there for the next attempt if this
+        // one is canceled.
+        save(QStringLiteral("elevation.f32"), float(),
+            [&saved](std::uint64_t cell) { return saved.source.elevations_m[std::size_t(cell)]; });
+        struct Basins
+        {
+            DepressionHierarchy hierarchy;
+            double milliseconds = 0.0;
+        };
+        const auto findBasins = [&saved, &job]()
+        {
+            const Clock::time_point started = Clock::now();
+            Basins basins;
+            basins.hierarchy = buildDepressionHierarchy(saved.source, true, &job->cancelled);
+            basins.milliseconds = std::chrono::duration<double, std::milli>(
+                Clock::now() - started).count();
+            return basins;
+        };
+        std::future<Basins> basins_alongside;
+        if (basinsAlongside(cells))
+            basins_alongside = std::async(std::launch::async, findBasins);
+        analyzeCompact(result, job->options, &job->cancelled);
         record_stage(QStringLiteral("d8_analysis"), analysis_started);
         if (job->cancelled.load())
             throw std::runtime_error("Job canceled");
@@ -1610,51 +1695,39 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
             job->maximum_breach_cut_m = result.maximum_breach_cut_m;
         }
         writeManifest(job);
-        const QDir folder(jobDirectory(job->id));
         const Clock::time_point raster_save_started = Clock::now();
-        {
-            // Encoding and hashing take most of the time, so the files are
-            // written side by side. Every future waits for its file, also when
-            // another one fails.
-            std::vector<std::future<void>> files;
-            const auto save = [this, &job, &folder, &files, cells]<typename T>(
-                const QString &name, T, const auto &value)
-            {
-                files.push_back(std::async(std::launch::async, [this, &job, &folder, cells, name, value]()
-                {
-                    const QString sha256 = writeRaster<T>(folder.filePath(name), cells, value,
-                                                          &job->cancelled);
-                    QMutexLocker locker(&this->jobs_mutex);
-                    job->artifact_integrity.insert(name, artifactRecord(cells * sizeof(T), sha256));
-                }));
-            };
-            const CompactAnalysis &saved = result;
-            save(QStringLiteral("elevation.f32"), float(),
-                [&saved](std::uint64_t cell) { return saved.source.elevations_m[std::size_t(cell)]; });
-            save(QStringLiteral("conditioned.f32"), float(),
-                [&saved](std::uint64_t cell) { return saved.conditioned_elevations_m[std::size_t(cell)]; });
-            save(QStringLiteral("potential-fill-depth.f32"), float(),
-                [&saved](std::uint64_t cell) { return saved.potentialFillDepth(cell); });
-            save(QStringLiteral("breach-cut-depth.f32"), float(),
-                [&saved](std::uint64_t cell) { return saved.breachCutDepth(cell); });
-            save(QStringLiteral("upstream-area.f64"), double(),
-                [&saved](std::uint64_t cell) { return saved.upstream_area_m2[std::size_t(cell)]; });
-            save(QStringLiteral("upstream-count.u64"), std::uint64_t(),
-                [&saved](std::uint64_t cell) { return saved.upstream_cell_count[std::size_t(cell)]; });
-            save(QStringLiteral("downstream.i64"), std::int64_t(),
-                [&saved](std::uint64_t cell) { return saved.downstreamCell(cell); });
-            for (std::future<void> &file : files) file.get();
-        }
+        save(QStringLiteral("conditioned.f32"), float(),
+            [&saved](std::uint64_t cell) { return saved.conditioned_elevations_m[std::size_t(cell)]; });
+        save(QStringLiteral("potential-fill-depth.f32"), float(),
+            [&saved](std::uint64_t cell) { return saved.potentialFillDepth(cell); });
+        save(QStringLiteral("breach-cut-depth.f32"), float(),
+            [&saved](std::uint64_t cell) { return saved.breachCutDepth(cell); });
+        save(QStringLiteral("upstream-area.f64"), double(),
+            [&saved](std::uint64_t cell) { return saved.upstream_area_m2[std::size_t(cell)]; });
+        save(QStringLiteral("upstream-count.u64"), std::uint64_t(),
+            [&saved](std::uint64_t cell) { return saved.upstream_cell_count[std::size_t(cell)]; });
+        save(QStringLiteral("downstream.i64"), std::int64_t(),
+            [&saved](std::uint64_t cell) { return saved.downstreamCell(cell); });
+        for (std::future<void> &file : files) file.get();
         record_stage(QStringLiteral("raster_persistence"), raster_save_started);
         enter_state(QStringLiteral("analyzing-basins"));
         writeManifest(job);
-        const Clock::time_point hierarchy_started = Clock::now();
-        // The basins need only the elevations; release everything else first.
-        const ElevationGrid elevations = std::move(result.source);
+        Basins basins;
+        if (basins_alongside.valid()) basins = basins_alongside.get();
+        else
+        {
+            // The basins need only the elevations; release everything else first.
+            ElevationGrid elevations = std::move(result.source);
+            result = CompactAnalysis{};
+            result.source = std::move(elevations);
+            basins = findBasins();
+        }
         result = CompactAnalysis{};
-        const DepressionHierarchy hierarchy = buildDepressionHierarchy(
-            elevations, true, &job->cancelled);
-        record_stage(QStringLiteral("depression_hierarchy"), hierarchy_started);
+        const DepressionHierarchy &hierarchy = basins.hierarchy;
+        {
+            QMutexLocker locker(&this->jobs_mutex);
+            job->stage_timings_ms.insert(QStringLiteral("depression_hierarchy"), basins.milliseconds);
+        }
         if (job->cancelled.load())
             throw std::runtime_error("Job canceled");
         const Clock::time_point basin_save_started = Clock::now();
@@ -1698,6 +1771,8 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
             QMutexLocker locker(&this->jobs_mutex);
             job->state = QStringLiteral("completed");
         }
+        if (job->native_aligned)
+            this->elevation_cache->removeCoveredBy(job->elevations(folder.path()));
     }
     catch (const std::exception &error)
     {
@@ -1997,6 +2072,32 @@ QStringList AnalysisService::stormTerrains(const QJsonObject &storm_terrain) con
     return ids;
 }
 
+QStringList AnalysisService::enclosingStormTerrains(const AnalysisRequest &request,
+                                                    std::uint64_t expected_cells) const
+{
+    std::vector<std::pair<std::uint64_t, QString>> found;
+    QMutexLocker locker(&this->jobs_mutex);
+    for (const QSharedPointer<Job> &job : std::as_const(this->job_map))
+    {
+        const TerrainBounds &bounds = job->requested_bounds;
+        const std::uint64_t cells = std::uint64_t(job->grid.columns) * job->grid.rows;
+        if (job->state == QStringLiteral("completed") && !job->storm_terrain.isEmpty() &&
+            job->native_aligned && request.native_aligned && job->dataset == request.dataset &&
+            job->native_coarsening == request.native_coarsening &&
+            job->options.fill_depressions == request.fill_depressions &&
+            !job->options.breach_depressions && !request.breach_depressions &&
+            bounds.west <= request.west && bounds.south <= request.south &&
+            bounds.east >= request.east && bounds.north >= request.north &&
+            sameGlo30Spacing(bounds, request) &&
+            cells <= 2 * expected_cells)
+            found.emplace_back(cells, job->id);
+    }
+    std::sort(found.begin(), found.end());
+    QStringList ids;
+    for (const auto &[cells, id] : found) ids.append(id);
+    return ids;
+}
+
 void AnalysisService::discardStormTerrain(const QString &id)
 {
     // Declared before every lock: releasing the last reference deletes files.
@@ -2011,6 +2112,18 @@ void AnalysisService::discardStormTerrain(const QString &id)
             return;
         this->job_map.remove(id);
         job->discarded_directory = jobDirectory(id);
+        if (job->native_aligned)
+        {
+            // Mostly the storm was enlarged: then its new analysis has them.
+            const Internal::StoredElevations elevations = job->elevations(job->discarded_directory);
+            const bool kept_elsewhere = std::any_of(this->job_map.cbegin(), this->job_map.cend(),
+                [this, &elevations](const QSharedPointer<Job> &other)
+                {
+                    return other->state == QStringLiteral("completed") && other->native_aligned &&
+                        Internal::covers(other->elevations(jobDirectory(other->id)), elevations);
+                });
+            if (!kept_elsewhere) job->elevation_heir = this->elevation_cache;
+        }
     }
     {
         QMutexLocker locker(&this->rainfall_creation_mutex);
@@ -3303,6 +3416,21 @@ QString sourceDigest(const QString &path, const QString &expected = QString(),
     return digest;
 }
 
+// Whether the file has this digest; reads it only if that is not known yet.
+bool hasDigest(const QString &path, const QString &sha256, const std::atomic<bool> *stop)
+{
+    const SourceStamp stamp = sourceStamp(path);
+    {
+        QMutexLocker lock(&known_digests_mutex);
+        const auto entry = known_digests.constFind(QFileInfo(path).absoluteFilePath());
+        if (entry != known_digests.cend() && entry->stamp == stamp) return entry->sha256 == sha256;
+    }
+    const QString digest = fileSha256(path, stop);
+    if (digest.isEmpty() || sourceStamp(path) != stamp) return false;
+    rememberDigest(path, stamp, digest);
+    return digest == sha256;
+}
+
 QString recordedSourceDigest(const QString &path, const QJsonObject &integrity,
                              const QString &name)
 {
@@ -3647,6 +3775,78 @@ QJsonObject AnalysisService::rainfallRedistributionImpl(
         if (error != nullptr) *error = QString::fromUtf8(ex.what());
         return {};
     }
+}
+
+std::vector<Internal::StoredElevations> AnalysisService::storedElevations() const
+{
+    std::vector<Internal::StoredElevations> stored = this->elevation_cache->all();
+    QMutexLocker locker(&this->jobs_mutex);
+    for (const QSharedPointer<Job> &job : std::as_const(this->job_map))
+    {
+        // Analyses from before the integrity inventory cannot be checked.
+        if (job->state != QStringLiteral("completed") || !job->native_aligned ||
+            job->artifact_integrity.isEmpty()) continue;
+        stored.push_back(job->elevations(jobDirectory(job->id)));
+        stored.back().owner = std::make_shared<const QSharedPointer<Job>>(job);
+    }
+    return stored;
+}
+
+std::uint64_t AnalysisService::reuseElevations(const QSharedPointer<Job> &job,
+                                               ElevationGrid &grid) const
+{
+    grid.elevations_m.assign(std::size_t(grid.columns) * grid.rows,
+                             std::numeric_limits<float>::quiet_NaN());
+    return Internal::copyStoredElevations(storedElevations(), job->dataset,
+        job->native_coarsening, grid, [this, &job](const Internal::StoredElevations &stored)
+        {
+            bool intact = false;
+            try { intact = hasDigest(stored.path, stored.sha256, &job->cancelled); }
+            catch (const std::exception &) {} // the file is gone
+            if (intact) this->elevation_cache->markUsed(stored.path);
+            return intact;
+        }, job->cancelled);
+}
+
+double AnalysisService::missingShare(const AnalysisRequest &request) const
+{
+    if (!request.native_aligned || this->config.terrain_reader) return 1.0;
+    std::vector<TerrainBounds> known;
+    for (const Internal::StoredElevations &stored : storedElevations())
+    {
+        const RasterGeometry &geometry = stored.grid.geometry;
+        const TerrainBounds bounds{geometry.origin_x,
+            geometry.origin_y - stored.grid.rows * geometry.pixel_height,
+            geometry.origin_x + stored.grid.columns * geometry.pixel_width, geometry.origin_y};
+        if (stored.dataset == request.dataset && stored.coarsening == request.native_coarsening &&
+            (request.dataset != QStringLiteral("copernicus-glo30") ||
+             sameGlo30Spacing(bounds, request)))
+            known.push_back(bounds);
+    }
+    if (known.empty()) return 1.0;
+    // Good enough for an estimate: look at the centres of 64 x 64 parts.
+    constexpr int parts = 64;
+    int missing = 0;
+    for (int row = 0; row < parts; ++row)
+        for (int column = 0; column < parts; ++column)
+        {
+            const double x = request.west + (request.east - request.west) * (column + 0.5) / parts;
+            const double y = request.south + (request.north - request.south) * (row + 0.5) / parts;
+            if (std::none_of(known.begin(), known.end(), [x, y](const TerrainBounds &bounds)
+                {
+                    return x > bounds.west && x < bounds.east && y > bounds.south && y < bounds.north;
+                }))
+                ++missing;
+        }
+    return double(missing) / (parts * parts);
+}
+
+bool AnalysisService::basinsAlongside(std::uint64_t cells) const
+{
+    const double memory = freeMemoryBytes();
+    return std::thread::hardware_concurrency() > 1 && memory > 0.0 &&
+        Internal::requiredMemoryBytes(cells) +
+            Internal::BasinMemoryBytesPerCell * double(cells) < memory;
 }
 
 namespace

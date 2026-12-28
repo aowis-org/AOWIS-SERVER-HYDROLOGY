@@ -6,14 +6,116 @@
 #include <cassert>
 #include <atomic>
 #include <cmath>
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
+#include <vector>
 
 using namespace Aowis::Hydrology;
 
+namespace
+{
+// Rounded to few values, so that there are ponds, plateaus and equal passes.
+ElevationGrid randomTerrain(std::mt19937 &random, bool holes)
+{
+    ElevationGrid grid;
+    grid.columns = 2 + random() % 40;
+    grid.rows = 2 + random() % 40;
+    grid.geometry.origin_x = 8.0;
+    grid.geometry.origin_y = 50.0;
+    grid.geometry.pixel_width = 0.001;
+    grid.geometry.pixel_height = 0.001;
+    const std::uint32_t values = 2 + random() % 60;
+    for (std::uint64_t cell = 0; cell < std::uint64_t(grid.columns) * grid.rows; ++cell)
+        grid.elevations_m.push_back(holes && random() % 20 == 0
+            ? std::numeric_limits<float>::quiet_NaN() : float(random() % values) * 0.5f - 5.0f);
+    return grid;
+}
+
+// The lowest level at which water gets from every cell to the edge or to a
+// missing cell, by lowering levels until nothing changes any more.
+std::vector<float> referenceFill(const ElevationGrid &grid)
+{
+    const std::int64_t columns = grid.columns, rows = grid.rows;
+    std::vector<float> levels(grid.elevations_m.size(), std::numeric_limits<float>::infinity());
+    for (bool changed = true; changed;)
+    {
+        changed = false;
+        for (std::int64_t y = 0; y < rows; ++y)
+            for (std::int64_t x = 0; x < columns; ++x)
+            {
+                const std::size_t cell = std::size_t(y * columns + x);
+                if (!std::isfinite(grid.elevations_m[cell])) continue;
+                float exit = std::numeric_limits<float>::infinity();
+                for (std::int64_t dy = -1; dy <= 1; ++dy)
+                    for (std::int64_t dx = -1; dx <= 1; ++dx)
+                    {
+                        const std::int64_t nx = x + dx, ny = y + dy;
+                        const bool open = nx < 0 || ny < 0 || nx >= columns || ny >= rows ||
+                            !std::isfinite(grid.elevations_m[std::size_t(ny * columns + nx)]);
+                        exit = std::min(exit, open ? -std::numeric_limits<float>::infinity()
+                                                   : levels[std::size_t(ny * columns + nx)]);
+                    }
+                const float level = std::max(grid.elevations_m[cell], exit);
+                if (level < levels[cell])
+                {
+                    levels[cell] = level;
+                    changed = true;
+                }
+            }
+    }
+    return levels;
+}
+
+bool same(const std::vector<float> &left, const std::vector<float> &right)
+{
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](float a, float b)
+    {
+        return a == b || (std::isnan(a) && std::isnan(b));
+    });
+}
+
+// Dividing the grid into bands must not show in any result.
+void testBands()
+{
+    std::mt19937 random(7);
+    for (int round = 0; round < 300; ++round)
+    {
+        AnalysisOptions options;
+        options.reject_interior_nodata = round % 3 != 0;
+        options.fill_depressions = round % 5 != 0;
+        options.breach_depressions = round % 4 == 1;
+        const ElevationGrid grid = randomTerrain(random, !options.reject_interior_nodata);
+        options.bands = 1;
+        const AnalysisResult whole = analyze(grid, options);
+        if (options.fill_depressions && !options.breach_depressions)
+        {
+            std::vector<float> expected = referenceFill(grid);
+            for (std::size_t cell = 0; cell < expected.size(); ++cell)
+                if (std::isnan(grid.elevations_m[cell])) expected[cell] = grid.elevations_m[cell];
+            assert(same(whole.conditioned_elevations_m, expected));
+        }
+        for (const std::uint32_t bands : {2U, 3U, 7U})
+        {
+            options.bands = bands;
+            const AnalysisResult divided = analyze(grid, options);
+            assert(same(divided.conditioned_elevations_m, whole.conditioned_elevations_m));
+            assert(same(divided.potential_fill_depth_m, whole.potential_fill_depth_m));
+            assert(divided.downstream == whole.downstream);
+            assert(divided.upstream_cell_count == whole.upstream_cell_count);
+            assert(divided.upstream_area_m2 == whole.upstream_area_m2);
+            assert(divided.potential_fill_volume_m3 == whole.potential_fill_volume_m3);
+        }
+    }
+}
+} // namespace
+
 int main()
 {
+    testBands();
     ElevationGrid grid;
     grid.columns = 5;
     grid.rows = 5;

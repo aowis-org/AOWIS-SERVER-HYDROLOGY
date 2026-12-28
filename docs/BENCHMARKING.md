@@ -271,6 +271,7 @@ recomputed and outliers investigated.
 | `stage_timings_ms.raster_persistence` / `basin_persistence` | Persisting derived archives |
 | `stage_timings_ms.total_worker` | Worker elapsed time, excluding prior queue wait |
 | `stage_timings_ms.queue_wait` | Time in analysis queue before worker started |
+| `terrain_fetch_details.reused_cells` | Cells taken from stored elevations instead of Map |
 | `terrain_fetch_details.patch_count` / `response_bytes` | Source requests and bytes received |
 | `terrain_fetch_details.map_request_ms` | **Sum** of individual Map request lifetimes; overlaps make it exceed wall time |
 | `terrain_fetch_details.map_request_wall_ms` | Wall span from first Map call issuance to last completed reply |

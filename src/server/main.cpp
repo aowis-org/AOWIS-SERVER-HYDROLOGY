@@ -56,6 +56,9 @@ http_keep_alive_timeout_s=5
 max_concurrent_heavy_queries=2
 ; Decoded basin hierarchies kept in memory, as a total basin count.
 hierarchy_cache_basins=4000000
+; Disk space in GB for elevations that no storm needs any more, so that the same
+; place can be calculated again without fetching them; 0 keeps none.
+elevation_cache_gb=10
 ; Optional shared secret (16..256 printable ASCII characters). When set, all
 ; routes except GET /status require "X-API-Key: <key>" or
 ; "Authorization: Bearer <key>".
@@ -220,6 +223,14 @@ bool loadConfig(const QString &file_path, bool explicitly_requested,
         return false;
     }
     config->hierarchy_cache_basins = std::uint64_t(hierarchy_basins);
+    const double cache_gb = settings.value(
+        QStringLiteral("server/elevation_cache_gb"), 10).toString().toDouble(&valid);
+    if (!valid || !(cache_gb >= 0.0 && cache_gb <= 100000.0))
+    {
+        *error = QStringLiteral("server/elevation_cache_gb must be between 0 and 100000");
+        return false;
+    }
+    config->elevation_cache_bytes = std::uint64_t(cache_gb * 1.0e9);
     const QString api_key = settings.value(QStringLiteral("server/api_key")).toString();
     if (!api_key.isEmpty() &&
         (api_key.size() < 16 || api_key.size() > 256 ||

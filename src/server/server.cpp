@@ -64,6 +64,7 @@ ServiceConfig serviceConfig(const ServerConfig &config)
     result.max_active_terrain_cells = config.max_active_terrain_cells;
     result.max_concurrent_heavy_queries = config.max_concurrent_heavy_queries;
     result.hierarchy_cache_basins = config.hierarchy_cache_basins;
+    result.elevation_cache_bytes = config.elevation_cache_bytes;
     return result;
 }
 
