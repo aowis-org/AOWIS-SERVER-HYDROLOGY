@@ -1,6 +1,7 @@
 #ifndef AOWIS_HYDROLOGY_SERVER_H
 #define AOWIS_HYDROLOGY_SERVER_H
 
+#include <aowis/hydrology/api.h>
 #include <aowis/hydrology/service.h>
 #include "http_adapter.h"
 
@@ -37,7 +38,8 @@ struct ServerConfig
     QByteArray api_key;
 };
 
-// Transport adapter; application and numerical state belong to AnalysisService.
+// Transport adapter: the requests are those of Api, the application and
+// numerical state belongs to AnalysisService.
 class Server final
 {
 public:
@@ -48,10 +50,9 @@ public:
     bool start(QString *error_message);
 
 private:
-    void setupRoutes();
-
     ServerConfig config;
     AnalysisService service;
+    Api api;
     HttpAdapter http;
     std::thread listener;
 };

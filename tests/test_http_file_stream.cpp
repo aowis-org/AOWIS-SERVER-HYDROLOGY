@@ -32,21 +32,21 @@ int main(int argc, char **argv)
         assert(result.write(expected.data(), qint64(expected.size())) == qint64(expected.size()));
     }
     HttpAdapter http;
-    http.route("/mask", HttpRequest::Method::Get, [&]()
+    http.add({QStringLiteral("/mask"), ApiRequest::Method::Get, [&](const QString &, const QString &, const ApiRequest &)
     {
         auto source = std::make_shared<QFile>(path);
         assert(source->open(QIODevice::ReadOnly));
-        return HttpResponse(QByteArrayLiteral("application/vnd.aowis.catchment-u8"), source);
-    });
+        return ApiResponse(QByteArrayLiteral("application/vnd.aowis.catchment-u8"), source);
+    }});
 #if defined(Q_OS_UNIX)
     // A download already holding a descriptor must survive eviction's unlink.
-    http.route("/unlinked", HttpRequest::Method::Get, [&]()
+    http.add({QStringLiteral("/unlinked"), ApiRequest::Method::Get, [&](const QString &, const QString &, const ApiRequest &)
     {
         auto source = std::make_shared<QFile>(path);
         assert(source->open(QIODevice::ReadOnly));
         assert(QFile::remove(path));
-        return HttpResponse(QByteArrayLiteral("application/vnd.aowis.catchment-u8"), source);
-    });
+        return ApiResponse(QByteArrayLiteral("application/vnd.aowis.catchment-u8"), source);
+    }});
 #endif
     const int port = http.bind_to_any_port("127.0.0.1");
     assert(port > 0);

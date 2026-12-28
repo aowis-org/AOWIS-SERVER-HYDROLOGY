@@ -12,6 +12,18 @@
 #include <cmath>
 #include <limits>
 
+#if defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(Q_OS_MACOS)
+#include <mach/mach.h>
+#endif
+
 namespace Aowis::Hydrology::Internal
 {
 namespace
@@ -86,6 +98,21 @@ double availableMemoryBytes()
         available = available > 0.0 ? std::min(available, in_group) : in_group;
     }
     return available;
+#elif defined(Q_OS_WIN)
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    return GlobalMemoryStatusEx(&memory) ? double(memory.ullAvailPhys) : 0.0;
+#elif defined(Q_OS_MACOS)
+    const mach_port_t host = mach_host_self();
+    vm_size_t page_bytes = 0;
+    vm_statistics64_data_t memory{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const bool known = host_page_size(host, &page_bytes) == KERN_SUCCESS &&
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&memory),
+                          &count) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    // Inactive pages are mostly files that can be read again.
+    return known ? (double(memory.free_count) + double(memory.inactive_count)) * double(page_bytes) : 0.0;
 #else
     return 0.0;
 #endif

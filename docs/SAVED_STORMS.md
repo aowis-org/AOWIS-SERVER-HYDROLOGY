@@ -279,5 +279,6 @@ Two servers must not share one output directory.
 `AnalysisService` offers the same operations without HTTP, for Standalone:
 `createStorm`, `storms`, `storm`, `updateStorm`, `duplicateStorm`, `deleteStorm`,
 `stormEstimate`, `calculateStorm` and `cancelStormCalculation`. They take and return the JSON
-described here. A service with a custom `terrain_reader` supports only
+described here. `Api::handle()` answers the requests above without HTTP, see
+[Integration](INTEGRATION.md). A service with a custom `terrain_reader` supports only
 `"grid_mode": "requested"`.

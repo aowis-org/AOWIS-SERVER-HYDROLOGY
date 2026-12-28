@@ -157,8 +157,12 @@ endif()
 if(AOWIS_HYDROLOGY_BUILD_SERVICE)
     find_package(Qt6 REQUIRED COMPONENTS Core Network)
     add_library(aowis-hydrology-service STATIC
+        include/aowis/hydrology/api.h
+        include/aowis/hydrology/api_message.h
+        include/aowis/hydrology/http_status.h
         include/aowis/hydrology/service.h
         include/aowis/hydrology/terrain_source.h
+        src/service/api.cpp
         src/service/service.cpp
         src/service/catchment_tasks.cpp
         src/service/coupled_simulation.cpp
@@ -201,7 +205,6 @@ if(AOWIS_HYDROLOGY_BUILD_SERVER)
         src/server/server.cpp
         src/server/server.h
         src/server/http_adapter.h
-        src/server/http_status.h
     )
     target_compile_features(aowis-server-hydrology PRIVATE cxx_std_20)
     target_link_libraries(aowis-server-hydrology PRIVATE
@@ -218,7 +221,7 @@ if(AOWIS_HYDROLOGY_BUILD_SERVER)
         target_include_directories(aowis-hydrology-http-file-stream-test PRIVATE
             "${AOWIS_HYDROLOGY_HTTPLIB_SOURCE}")
         target_link_libraries(aowis-hydrology-http-file-stream-test PRIVATE
-            Qt6::Core Threads::Threads)
+            AOWIS::HydrologyService Threads::Threads)
         add_test(NAME aowis-hydrology-http-file-stream
             COMMAND aowis-hydrology-http-file-stream-test)
         set_tests_properties(aowis-hydrology-http-file-stream PROPERTIES
@@ -390,13 +393,18 @@ if(BUILD_TESTING)
         add_test(NAME aowis-hydrology-service COMMAND aowis-hydrology-service-test)
         set_tests_properties(aowis-hydrology-service PROPERTIES LABELS "hydrology;aowis")
 
+        add_executable(aowis-hydrology-api-test tests/test_api.cpp)
+        target_link_libraries(aowis-hydrology-api-test PRIVATE AOWIS::HydrologyService)
+        add_test(NAME aowis-hydrology-api COMMAND aowis-hydrology-api-test)
+        set_tests_properties(aowis-hydrology-api PROPERTIES LABELS "hydrology;aowis")
+
         add_executable(aowis-hydrology-storms-test tests/test_storms.cpp)
         target_link_libraries(aowis-hydrology-storms-test PRIVATE AOWIS::HydrologyService)
         add_test(NAME aowis-hydrology-storms COMMAND aowis-hydrology-storms-test)
         set_tests_properties(aowis-hydrology-storms PROPERTIES LABELS "hydrology;aowis")
 
         add_executable(aowis-hydrology-http-status-test tests/test_http_status.cpp)
-        target_link_libraries(aowis-hydrology-http-status-test PRIVATE Qt6::Core)
+        target_link_libraries(aowis-hydrology-http-status-test PRIVATE AOWIS::HydrologyService)
         add_test(NAME aowis-hydrology-http-status COMMAND aowis-hydrology-http-status-test)
         set_tests_properties(aowis-hydrology-http-status PROPERTIES LABELS "hydrology;aowis")
 

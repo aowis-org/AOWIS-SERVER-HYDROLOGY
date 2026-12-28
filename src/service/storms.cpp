@@ -352,7 +352,7 @@ void AnalysisService::restoreStorms()
             storm->terrain_job_id = saved.value(QStringLiteral("terrain_job_id")).toString();
             storm->result = saved.value(QStringLiteral("result")).toObject();
             storm->error = saved.value(QStringLiteral("calculating")).toBool()
-                ? QStringLiteral("The server stopped before the calculation finished")
+                ? QStringLiteral("Hydrology stopped before the calculation finished")
                 : saved.value(QStringLiteral("error")).toString();
             this->storm_map.insert(storm->id, storm);
         }

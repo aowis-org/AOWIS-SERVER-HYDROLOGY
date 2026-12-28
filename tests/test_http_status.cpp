@@ -1,7 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG // Exercise assertions in Release builds, too.
 #endif
-#include "../src/server/http_status.h"
+#include <aowis/hydrology/http_status.h>
 
 #include <cassert>
 #include <iostream>

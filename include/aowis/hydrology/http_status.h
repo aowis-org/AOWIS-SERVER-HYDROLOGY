@@ -1,8 +1,9 @@
 #ifndef AOWIS_HYDROLOGY_HTTP_STATUS_H
 #define AOWIS_HYDROLOGY_HTTP_STATUS_H
 
-// Transport-only mapping of AnalysisService error messages to HTTP status
-// codes. Header-only and Qt Core only, so it is unit-tested directly.
+// Mapping of AnalysisService error messages to the status of an answer; the
+// numbers are those of HTTP. Header-only and Qt Core only, so it is unit-tested
+// directly.
 #include <QLatin1String>
 #include <QString>
 

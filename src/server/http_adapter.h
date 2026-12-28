@@ -1,141 +1,104 @@
 #ifndef AOWIS_HYDROLOGY_HTTP_ADAPTER_H
 #define AOWIS_HYDROLOGY_HTTP_ADAPTER_H
 
-// Minimal typed bridge from the service's Qt value types to cpp-httplib.
+// Offers the routes of the Hydrology API (api.h) through cpp-httplib.
 // There is no Qt HttpServer dependency and no QObjects cross HTTP threads.
 #include <httplib.h>
-#include "http_status.h"
+#include <aowis/hydrology/api.h>
+
 #include <QByteArray>
 #include <QFile>
+#include <QJsonDocument>
 #include <QMutex>
 #include <QMutexLocker>
-#include <algorithm>
-#include <limits>
 #include <QString>
 #include <QUrl>
-#include <functional>
+
+#include <algorithm>
 #include <memory>
 #include <string>
-#include <type_traits>
-#include <utility>
 
 namespace Aowis::Hydrology
 {
-class HttpRequest
+inline void writeResponse(const ApiResponse &answer, httplib::Response &output)
 {
-public:
-    enum class Method { Get, Post, Patch, Delete };
-    explicit HttpRequest(const httplib::Request &request)
-        : content(QByteArray(request.body.data(), qsizetype(request.body.size()))),
-          target(QUrl::fromEncoded(QByteArray(request.target.data(),
-                                            qsizetype(request.target.size())))) {}
-    const QByteArray &body() const { return content; }
-    const QUrl &url() const { return target; }
-private:
-    QByteArray content;
-    QUrl target;
-};
-
-class HttpResponse
-{
-public:
-    using StatusCode = HttpStatus;
-    HttpResponse(QByteArray mime, QByteArray body,
-                 StatusCode status = StatusCode::Ok)
-        : mime(std::move(mime)), data(std::move(body)), status(int(status)) {}
-    HttpResponse(QByteArray mime, std::shared_ptr<QFile> source,
-                 StatusCode status = StatusCode::Ok)
-        : mime(std::move(mime)), file(std::move(source)), status(int(status)) {}
-    void write(httplib::Response &output) const {
-        output.status = status;
-        if (file) {
-            // File is already opened under the service's task-eviction lock.
-            // The content provider owns it until the response is finished;
-            // its only allocation is one <=64 KiB read at a time.
-            auto source = file;
-            auto read_lock = std::make_shared<QMutex>();
-            const qint64 total = source->size();
-            output.set_content_provider(size_t(total), mime.toStdString(),
-                [source, read_lock, total](size_t offset, size_t length,
-                                           httplib::DataSink &sink) {
-                    if (offset > size_t(total) || length > size_t(total) - offset)
-                        return false;
-                    QMutexLocker guard(read_lock.get());
-                    if (!source->seek(qint64(offset))) return false;
-                    const qsizetype chunk_size = qsizetype(std::min<size_t>(length, 64 * 1024));
-                    const QByteArray chunk = source->read(chunk_size);
-                    return chunk.size() == chunk_size &&
-                        sink.write(chunk.constData(), size_t(chunk.size()));
-                });
-        } else if (data.size() > 64 * 1024) {
-            // Stream bounded binary products without duplicating the full
-            // QByteArray in an additional std::string response buffer.
-            auto payload = std::make_shared<QByteArray>(data);
-            output.set_content_provider(size_t(payload->size()), mime.toStdString(),
-                [payload](size_t offset, size_t length, httplib::DataSink &sink) {
-                    if (offset > size_t(payload->size()) ||
-                        length > size_t(payload->size()) - offset) return false;
-                    return sink.write(payload->constData() + offset, length);
-                });
-        } else {
-            output.set_content(std::string(data.constData(), size_t(data.size())),
-                               mime.toStdString());
-        }
+    output.status = answer.status();
+    const std::string mime = answer.mime().toStdString();
+    if (answer.file())
+    {
+        // File is already opened under the service's task-eviction lock.
+        // The content provider owns it until the response is finished;
+        // its only allocation is one <=64 KiB read at a time.
+        auto source = answer.file();
+        auto read_lock = std::make_shared<QMutex>();
+        const qint64 total = source->size();
+        output.set_content_provider(size_t(total), mime,
+            [source, read_lock, total](size_t offset, size_t length, httplib::DataSink &sink)
+            {
+                if (offset > size_t(total) || length > size_t(total) - offset)
+                    return false;
+                QMutexLocker guard(read_lock.get());
+                if (!source->seek(qint64(offset))) return false;
+                const qsizetype chunk_size = qsizetype(std::min<size_t>(length, 64 * 1024));
+                const QByteArray chunk = source->read(chunk_size);
+                return chunk.size() == chunk_size &&
+                    sink.write(chunk.constData(), size_t(chunk.size()));
+            });
+        return;
     }
-private:
-    QByteArray mime;
-    QByteArray data;
-    std::shared_ptr<QFile> file;
-    int status;
-};
+    const QByteArray data = answer.isJson()
+        ? QJsonDocument(answer.json()).toJson(QJsonDocument::Compact) : answer.bytes();
+    if (data.size() <= 64 * 1024)
+    {
+        output.set_content(std::string(data.constData(), size_t(data.size())), mime);
+        return;
+    }
+    // Stream large answers without duplicating the full QByteArray in an
+    // additional std::string response buffer.
+    auto payload = std::make_shared<QByteArray>(data);
+    output.set_content_provider(size_t(payload->size()), mime,
+        [payload](size_t offset, size_t length, httplib::DataSink &sink)
+        {
+            if (offset > size_t(payload->size()) ||
+                length > size_t(payload->size()) - offset) return false;
+            return sink.write(payload->constData() + offset, length);
+        });
+}
 
 class HttpAdapter final : public httplib::Server
 {
 public:
-    template <typename F>
-    void route(const std::string &path, HttpRequest::Method method, F handler)
+    void add(const Api::Route &route)
     {
-        std::string target = path;
+        std::string target = route.pattern.toStdString();
         size_t position = 0;
         size_t index = 0;
         while ((position = target.find("<arg>", position)) != std::string::npos)
         {
-            const auto name = ":arg" + std::to_string(index++);
+            const std::string name = ":arg" + std::to_string(index++);
             target.replace(position, 5, name);
             position += name.length();
         }
-        auto bridge = [handler = std::move(handler)](const httplib::Request &request,
-                                                    httplib::Response &response) {
-            const HttpRequest input(request);
-            const auto param = [&](const char *name) {
+        const Handler bridge = [handler = route.handler](const httplib::Request &request,
+                                                        httplib::Response &response)
+        {
+            const auto argument = [&request](const char *name)
+            {
                 const auto it = request.path_params.find(name);
                 return it == request.path_params.end()
-                    ? QString() : QString::fromUtf8(it->second.data(), int(it->second.size()));
+                    ? QString() : QString::fromUtf8(it->second.data(), qsizetype(it->second.size()));
             };
-            const QString first = param("arg0");
-            const QString second = param("arg1");
-            const HttpResponse answer = [&]() -> HttpResponse {
-                if constexpr (std::is_invocable_v<F, const QString &, const QString &, const HttpRequest &>)
-                    return handler(first, second, input);
-                else if constexpr (std::is_invocable_v<F, const QString &, const QString &>)
-                    return handler(first, second);
-                else if constexpr (std::is_invocable_v<F, const QString &, const HttpRequest &>)
-                    return handler(first, input);
-                else if constexpr (std::is_invocable_v<F, const QString &>)
-                    return handler(first);
-                else if constexpr (std::is_invocable_v<F, const HttpRequest &>)
-                    return handler(input);
-                else
-                    return handler();
-            }();
-            answer.write(response);
+            const ApiRequest input(
+                QUrl::fromEncoded(QByteArray(request.target.data(), qsizetype(request.target.size()))),
+                QByteArray(request.body.data(), qsizetype(request.body.size())));
+            writeResponse(handler(argument("arg0"), argument("arg1"), input), response);
         };
-        switch (method)
+        switch (route.method)
         {
-        case HttpRequest::Method::Get: Get(target, std::move(bridge)); break;
-        case HttpRequest::Method::Post: Post(target, std::move(bridge)); break;
-        case HttpRequest::Method::Patch: Patch(target, std::move(bridge)); break;
-        case HttpRequest::Method::Delete: Delete(target, std::move(bridge)); break;
+        case ApiRequest::Method::Get: Get(target, bridge); break;
+        case ApiRequest::Method::Post: Post(target, bridge); break;
+        case ApiRequest::Method::Patch: Patch(target, bridge); break;
+        case ApiRequest::Method::Delete: Delete(target, bridge); break;
         }
     }
 };

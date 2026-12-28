@@ -21,7 +21,7 @@ struct SourceConfig
     QByteArray map_read_api_key; // optional existing Map read credential
     int request_timeout_ms = 180000;
     int patch_size = 256;
-    int max_concurrent_requests = 4; // REST only; standalone Map remains sequential
+    int max_concurrent_requests = 4; // at most 4
 #ifdef AOWIS_HYDROLOGY_LOCAL_MAP
     Aowis::Map::TerrainData *local_map = nullptr;
 #endif

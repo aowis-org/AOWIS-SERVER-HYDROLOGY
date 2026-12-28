@@ -167,7 +167,7 @@ target_link_libraries(aowis-server-gui PRIVATE AOWIS::HydrologyService)
 Inject a `ServiceConfig::terrain_reader` callback or configure the optional
 `AOWIS_HYDROLOGY_USE_LOCAL_MAP=ON` adapter to borrow the caller's Map instance.
 The caller owns that instance for the entire service lifetime; a shared Map
-instance must be thread-safe before increasing terrain analysis workers.
+instance is called from several threads at once.
 The HTTP executable always obtains terrain over Map REST. See
 [Integration](docs/INTEGRATION.md) for exact ownership and API behavior.
 
@@ -259,9 +259,9 @@ cancelable queue rather than accumulating arbitrary pending thread-pool tasks.
 `GET /status` exposes `terrain_jobs` with queued, running, outstanding and
 limit counts; the same metrics are available through the C++ service.
 `max_concurrent_requests` accepts 1–4 (default 4) and controls
-**Map HTTP patches per active analysis**, not a global Map limit. Four workers
-with four requests per worker may have 16 Map requests outstanding. The
-borrowed in-process Map interface remains sequential. Increasing workers can
+**Map patches per active analysis**, not a global Map limit. Four workers
+with four requests per worker may have 16 Map requests outstanding. With the
+borrowed in-process Map it is the number of reading threads. Increasing workers can
 multiply peak RAM; benchmark representative requests before doing so.
 Configuration changes require a server restart.
 
@@ -302,7 +302,7 @@ remove the transient catchment spool; spools of killed processes are removed
 by the next start.
 
 **HTTP status codes** for service errors follow one table
-(`src/server/http_status.h`): `429` capacity/busy/queue full (including the
+(`include/aowis/hydrology/http_status.h`): `429` capacity/busy/queue full (including the
 redistribution, inundation and coupled-simulation queues, formerly `409`),
 `503` verification pending, `409` not completed / not ready / no active task,
 `404` unknown entity, `400` rejected input, `500` storage corruption or I/O.

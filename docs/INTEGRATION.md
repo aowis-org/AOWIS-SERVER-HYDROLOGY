@@ -37,6 +37,21 @@ running Map/Hydrology HTTP daemons inside Standalone. The algorithms and
 application-service semantics are shared with the HTTP deployment; only the
 terrain adapter and client transport change.
 
+`Aowis::Hydrology::Api` (`api.h`) answers all requests of the HTTP API without
+a connection, with the same JSON, rasters, status codes and error texts:
+
+```cpp
+AnalysisService service(config); // config.source.local_map = &terrain
+service.initialize(&error);
+const Api api(service, config);
+const ApiResponse answer = api.handle(ApiRequest::Method::Get,
+    ApiRequest(QUrl(QStringLiteral("/v1/storms"))));
+```
+
+`handle()` runs on the calling thread and can take a while, so a GUI calls it
+from worker threads; it is thread-safe. AOWIS-SERVER-Standalone uses it for the
+drainage editor and monitor. The HTTP server is an adapter over the same class.
+
 ## Library targets
 
 | Target | Responsibilities | Dependencies |
@@ -200,8 +215,9 @@ result formats.
   and `active_cell_limit` for operations
   and benchmarks. Analysis admission is separate from asynchronous
   redistribution, inundation and coupled-simulation task scheduling.
-- HTTP Map retrieval supports 1–4 parallel patch calls per active analysis;
-  the in-process borrowed Map path is sequential. There is no service-wide
+- Map retrieval uses 1–4 parallel patch calls per active analysis
+  (`max_concurrent_requests`), over HTTP and in-process. In-process they are
+  threads; Map's downloads run one at a time. There is no service-wide
   Map request semaphore in the current implementation.
 - Some results are explicitly unavailable even after their task completes:
   unresolved partial basin merges can prohibit an inundation depth raster.
@@ -222,9 +238,9 @@ must account for **both** Hydrology worker memory and Map process/cache
 memory. The [benchmark guide](BENCHMARKING.md) describes the repeatable
 validation tools and [findings](BENCHMARK_FINDINGS.md) record observed limits.
 
-GUI and Standalone integration remains a distinct repository-level activity;
-this module documents its interfaces but does not claim end-user GUI wiring
-exists merely because these libraries are linkable.
+AOWIS-SERVER-Standalone links these libraries into the GUI; its
+`aowis-standalone-embedded-hydrology` test calculates a storm that way with the
+real Map library.
 
 ### HTTP transport and worker ownership
 

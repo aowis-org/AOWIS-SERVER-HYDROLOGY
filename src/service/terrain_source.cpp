@@ -20,9 +20,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace Aowis::Hydrology
@@ -30,6 +35,8 @@ namespace Aowis::Hydrology
 namespace
 {
 using Clock = std::chrono::steady_clock;
+
+constexpr int MaximumPatchAttempts = 4;
 
 QString precise(double value)
 {
@@ -230,27 +237,73 @@ TerrainBounds patchBounds(const ElevationGrid &geometry, const TerrainPatch &pat
 }
 
 #ifdef AOWIS_HYDROLOGY_LOCAL_MAP
+using MapStatus = Aowis::Map::TerrainProviderFetchStatus;
+
+// Downloads what Map does not have yet, which can be canceled, and reads the
+// window. Downloads that fail for a passing reason are repeated a few times.
+Aowis::Map::TerrainAnalysisGridResult localWindow(const SourceConfig &source,
+    const Aowis::Map::TerrainAnalysisGridRequest &request, const std::atomic<bool> &cancel_requested,
+    std::mutex &downloads)
+{
+    // One at a time: neighbouring windows need the same large source files.
+    std::unique_lock<std::mutex> downloading(downloads);
+    // Map only reads the flag, and only until the call returns.
+    const std::shared_ptr<std::atomic_bool> cancel(
+        const_cast<std::atomic<bool> *>(&cancel_requested), [](std::atomic_bool *) {});
+    Aowis::Map::TerrainProviderFetchResult acquired;
+    for (int attempt = 1; ; ++attempt)
+    {
+        acquired = source.local_map->acquireGridSources(request, cancel);
+        if (cancel_requested.load())
+            throw std::runtime_error("Job canceled");
+        // Map cancels by itself when its settings change.
+        const bool passing = acquired.status == MapStatus::NetworkError ||
+            acquired.status == MapStatus::Cancelled;
+        if (!passing || attempt == MaximumPatchAttempts)
+            break;
+        const Clock::time_point retry = Clock::now() + std::chrono::milliseconds(250 << attempt);
+        while (Clock::now() < retry && !cancel_requested.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (acquired.status == MapStatus::Ready)
+    {
+        downloading.unlock();
+        return source.local_map->analysisGrid(request, false);
+    }
+    Aowis::Map::TerrainAnalysisGridResult failed;
+    failed.status = acquired.status;
+    failed.error_message = acquired.error_message;
+    return failed;
+}
+
+[[noreturn]] void localFailure(const SourceConfig &source,
+    const Aowis::Map::TerrainAnalysisGridResult &result)
+{
+    if (result.status == MapStatus::SourceUnavailable &&
+        !source.local_map->cascadeConfig().allow_direct_fetch)
+        throw std::runtime_error("The elevation data of this area is not stored here, and "
+                                 "downloading it is turned off in the map settings");
+    throw std::runtime_error(QStringLiteral("Map terrain grid request failed: %1")
+        .arg(result.error_message).toStdString());
+}
+
 Aowis::Map::TerrainAnalysisGridResult localNativeWindow(const SourceConfig &source,
-    const TerrainBounds &bounds, const QString &dataset)
+    const TerrainBounds &bounds, const QString &dataset, const std::atomic<bool> &cancel_requested,
+    std::mutex &downloads)
 {
     Aowis::Map::TerrainAnalysisGridRequest request;
     request.dataset = dataset;
     request.bounds = {bounds.west, bounds.south, bounds.east, bounds.north};
     request.columns = request.rows = 512;
     request.native_aligned = true;
-    auto result = source.local_map->analysisGrid(request);
-    if (result.status != Aowis::Map::TerrainProviderFetchStatus::Ready ||
-        !result.native_geometry.has_value())
-        throw std::runtime_error(QStringLiteral("Map native DEM request failed: %1")
-            .arg(result.error_message).toStdString());
-    if (dataset == QStringLiteral("copernicus-glo30") &&
-        result.vertical_datum != Aowis::Map::TerrainVerticalDatum::Egm2008)
-        throw std::runtime_error("Map native DEM response has unsupported vertical datum");
-    return result;
+    return localWindow(source, request, cancel_requested, downloads);
 }
 
-NativeWindow localNativeGeometry(const Aowis::Map::TerrainAnalysisGridResult &result)
+NativeWindow localNativeGeometry(const SourceConfig &source,
+    const Aowis::Map::TerrainAnalysisGridResult &result)
 {
+    if (result.status != MapStatus::Ready || !result.native_geometry.has_value())
+        localFailure(source, result);
     const auto &g = *result.native_geometry;
     if (result.vertical_datum != Aowis::Map::TerrainVerticalDatum::Egm2008 &&
         result.vertical_datum != Aowis::Map::TerrainVerticalDatum::Unknown)
@@ -356,8 +409,6 @@ struct PatchRequest
     bool native = false;
     int attempts = 0;
 };
-
-constexpr int MaximumPatchAttempts = 4;
 
 // Nothing wrong with the request itself: worth asking again.
 bool passingFailure(int status, QNetworkReply::NetworkError error)
@@ -565,6 +616,139 @@ void readRemoteTerrain(const SourceConfig &source, ElevationGrid &grid,
             last_finished - first_issued).count();
 }
 
+#ifdef AOWIS_HYDROLOGY_LOCAL_MAP
+// Reads the patches on up to max_concurrent_requests threads: decoding the
+// source files takes most of the time.
+void readLocalTerrain(const SourceConfig &source, ElevationGrid &grid,
+                      const QString &dataset, const std::atomic<bool> &cancel_requested,
+                      TerrainFetchMetrics *metrics, bool native, std::uint32_t coarsening,
+                      std::atomic<double> *finished_fraction)
+{
+    const FetchPlan plan = fetchPlan(grid, source.patch_size, coarsening);
+    const std::uint32_t patch_columns = (plan.source.columns - 1) / plan.patch_size + 1;
+    const std::vector<std::uint64_t> wanted = missingPatches(grid, plan);
+    if (wanted.empty()) return;
+    const std::size_t worker_count = std::min(wanted.size(), std::size_t(source.max_concurrent_requests));
+    const Clock::time_point started = Clock::now();
+
+    std::mutex downloads;
+    std::mutex mutex; // for everything below, and the metrics
+    std::size_t next = 0;
+    std::uint64_t finished = 0;
+    // Rows of patches known to have another sample spacing.
+    std::vector<bool> other_spacing((plan.source.rows - 1) / plan.patch_size + 1, false);
+    std::exception_ptr failure;
+
+    const auto readPatch = [&](std::uint64_t issue_number)
+    {
+        const std::uint64_t number = wanted[std::size_t(issue_number)];
+        const std::uint32_t patch_row = std::uint32_t(number / patch_columns);
+        const TerrainPatch patch = patchAt(plan.source, plan.patch_size, patch_row * plan.patch_size,
+                                           std::uint32_t(number % patch_columns) * plan.patch_size);
+        bool native_patch = native;
+        if (native)
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            native_patch = !other_spacing[patch_row];
+        }
+        const Clock::time_point request_started = Clock::now();
+        Aowis::Map::TerrainAnalysisGridResult result;
+        if (native_patch)
+        {
+            result = localNativeWindow(source, patchBounds(plan.source, patch, true), dataset,
+                                       cancel_requested, downloads);
+            // Map has no single native lattice for a patch across a change of
+            // spacing or with sea without samples.
+            native_patch = result.status != MapStatus::UnsupportedAddress &&
+                result.status != MapStatus::SourceUnavailable;
+            if (native_patch)
+            {
+                const NativeWindow window = localNativeGeometry(source, result);
+                native_patch = matchingNativePatch(window, plan.source, patch);
+                if (!native_patch && !otherSpacing(window, plan.source))
+                    throw std::runtime_error("Map native DEM patch does not match the analysis grid");
+            }
+            if (!native_patch)
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                other_spacing[patch_row] = true;
+            }
+        }
+        if (!native_patch)
+        {
+            const TerrainBounds bounds = patchBounds(plan.source, patch, false);
+            Aowis::Map::TerrainAnalysisGridRequest request;
+            request.dataset = dataset;
+            request.bounds = {bounds.west, bounds.south, bounds.east, bounds.north};
+            request.columns = patch.columns;
+            request.rows = patch.rows;
+            result = localWindow(source, request, cancel_requested, downloads);
+            if (result.status != MapStatus::Ready ||
+                result.elevations_m.size() != patch.columns * patch.rows)
+                localFailure(source, result);
+        }
+        const double request_ms = elapsedMs(request_started);
+        const Clock::time_point copy_started = Clock::now();
+        // Patches have no cell in common, so this needs no lock.
+        storePatch(grid, patch, coarsening, [&result, &patch](int y, int x)
+        {
+            return result.elevations_m.at(y * patch.columns + x);
+        });
+        const double copy_ms = elapsedMs(copy_started);
+        const std::lock_guard<std::mutex> lock(mutex);
+        recordRequest(metrics, request_ms,
+            std::uint64_t(patch.columns) * std::uint64_t(patch.rows) * sizeof(float),
+            QStringLiteral("map_in_process"), issue_number);
+        if (metrics != nullptr)
+        {
+            if (native && !native_patch) ++metrics->resampled_patches;
+            metrics->raster_copy_ms += copy_ms;
+        }
+        ++finished;
+        if (finished_fraction != nullptr)
+            finished_fraction->store(double(finished) / double(wanted.size()));
+    };
+    const auto work = [&]()
+    {
+        while (true)
+        {
+            std::size_t issue_number = 0;
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                if (failure || next == wanted.size() || cancel_requested.load()) return;
+                issue_number = next++;
+            }
+            try { readPatch(issue_number); }
+            catch (...)
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                if (!failure) failure = std::current_exception();
+            }
+        }
+    };
+    {
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count - 1);
+        for (std::size_t index = 1; index < worker_count; ++index)
+        {
+            // With fewer threads than wanted it only takes longer.
+            try { workers.emplace_back(work); }
+            catch (const std::system_error &) { break; }
+        }
+        work();
+        for (std::thread &worker : workers) worker.join();
+    }
+    if (cancel_requested.load())
+        throw std::runtime_error("Job canceled");
+    if (failure) std::rethrow_exception(failure);
+    if (metrics != nullptr)
+    {
+        metrics->peak_in_flight = int(worker_count);
+        metrics->map_request_wall_ms = elapsedMs(started);
+    }
+}
+#endif
+
 // Where to look for the source lattice: at the centre, or, if GLO-30 has a
 // wider longitude spacing there, at the edge with the finest samples.
 double probeLatitude(const TerrainBounds &bounds, const QString &dataset)
@@ -608,7 +792,11 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     NativeWindow native;
 #ifdef AOWIS_HYDROLOGY_LOCAL_MAP
     if (source.local_map != nullptr)
-        native = localNativeGeometry(localNativeWindow(source, probe, dataset));
+    {
+        std::mutex downloads;
+        native = localNativeGeometry(source,
+            localNativeWindow(source, probe, dataset, cancel_requested, downloads));
+    }
     else
 #endif
     {
@@ -711,68 +899,8 @@ ElevationGrid readTerrain(const SourceConfig &source, ElevationGrid grid,
 #ifdef AOWIS_HYDROLOGY_LOCAL_MAP
     if (source.local_map != nullptr)
     {
-        // The borrowed Map instance may have its own thread-affinity and
-        // synchronization constraints. Keep its existing sequential contract.
-        const FetchPlan plan = fetchPlan(grid, source.patch_size, coarsening);
-        const std::uint32_t patch_columns = (plan.source.columns - 1) / plan.patch_size + 1;
-        const std::vector<std::uint64_t> wanted = missingPatches(grid, plan);
-        std::uint64_t native_failed_row = std::numeric_limits<std::uint64_t>::max();
-        std::uint64_t issued = 0;
-        for (const std::uint64_t number : wanted)
-        {
-            if (cancel_requested.load())
-                throw std::runtime_error("Job canceled");
-            const std::uint64_t patch_row = number / patch_columns;
-            bool native_row = native_aligned && patch_row != native_failed_row;
-            const TerrainPatch patch = patchAt(plan.source, plan.patch_size,
-                std::uint32_t(patch_row) * plan.patch_size,
-                std::uint32_t(number % patch_columns) * plan.patch_size);
-            const Clock::time_point request_started = Clock::now();
-            Aowis::Map::TerrainAnalysisGridResult result;
-            if (native_row)
-            {
-                result = localNativeWindow(source, patchBounds(plan.source, patch, true), dataset);
-                const NativeWindow window = localNativeGeometry(result);
-                if (!matchingNativePatch(window, plan.source, patch))
-                {
-                    if (!otherSpacing(window, plan.source))
-                        throw std::runtime_error("Map native DEM patch does not match the analysis grid");
-                    native_row = false;
-                    native_failed_row = patch_row;
-                }
-            }
-            if (!native_row)
-            {
-                const TerrainBounds bounds = patchBounds(plan.source, patch, false);
-                Aowis::Map::TerrainAnalysisGridRequest request;
-                request.dataset = dataset;
-                request.bounds = {bounds.west, bounds.south, bounds.east, bounds.north};
-                request.columns = patch.columns;
-                request.rows = patch.rows;
-                result = source.local_map->analysisGrid(request);
-                if (result.status != Aowis::Map::TerrainProviderFetchStatus::Ready ||
-                    result.elevations_m.size() != patch.columns * patch.rows)
-                    throw std::runtime_error(result.error_message.toStdString());
-            }
-            const double request_ms = elapsedMs(request_started);
-            recordRequest(metrics, request_ms,
-                std::uint64_t(patch.columns) * std::uint64_t(patch.rows) * sizeof(float),
-                QStringLiteral("map_in_process"), issued++);
-            const Clock::time_point copy_started = Clock::now();
-            storePatch(grid, patch, coarsening, [&result, &patch](int y, int x)
-            {
-                return result.elevations_m[y * patch.columns + x];
-            });
-            if (metrics != nullptr)
-            {
-                if (native_aligned && !native_row) ++metrics->resampled_patches;
-                metrics->raster_copy_ms += elapsedMs(copy_started);
-                metrics->map_request_wall_ms += request_ms;
-                metrics->peak_in_flight = 1;
-            }
-            if (finished_fraction != nullptr)
-                finished_fraction->store(double(issued) / double(wanted.size()));
-        }
+        readLocalTerrain(source, grid, dataset, cancel_requested, metrics, native_aligned,
+                         coarsening, finished_fraction);
         return grid;
     }
 #endif
