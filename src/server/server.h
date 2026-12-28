@@ -17,7 +17,7 @@ struct ServerConfig
     SourceConfig source;
     QString output_directory;
     QString dataset = QStringLiteral("copernicus-glo30");
-    std::uint64_t maximum_cells = 10000000;
+    std::uint64_t maximum_cells = 0; // 0: what fits into the free memory
     // DEM-based coupled geometry/scenario forcing is an additional costly
     // workload. Keep its independently configurable ceiling explicit.
     std::uint64_t maximum_coupled_dem_cells = 10000000;

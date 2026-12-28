@@ -142,8 +142,7 @@ manifest is written last through `QSaveFile`; partially written scenarios
 are not discoverable through the list/detail APIs. Saved results remain
 available after a service restart, subject to the parent analysis job
 remaining present. The current service bounds requests to 32 polygons,
-30,000 vertices overall, 500,000 raster cells in the selection's bounding
-box, and 64 committed or in-progress scenarios per terrain job. Incomplete
+30,000 vertices overall, and 64 committed or in-progress scenarios per terrain job. Incomplete
 scenario directories without a published manifest do not consume quota.
 Complex clipped cells have an additional geometric edge budget.
 

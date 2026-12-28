@@ -63,7 +63,7 @@ MapCoordinate utmToWgs84(const UtmCoordinate &utm)
 void validateRasterGeometry(const RasterGeometry &geometry,
                             std::uint32_t columns, std::uint32_t rows)
 {
-    if (columns < 2 || rows < 2 || columns > 100000 || rows > 100000 ||
+    if (columns < 2 || rows < 2 || columns > MaximumGridSide || rows > MaximumGridSide ||
         !std::isfinite(geometry.origin_x) || !std::isfinite(geometry.origin_y) ||
         !std::isfinite(geometry.pixel_width) || !std::isfinite(geometry.pixel_height) ||
         geometry.pixel_width <= 0.0 || geometry.pixel_height <= 0.0 ||

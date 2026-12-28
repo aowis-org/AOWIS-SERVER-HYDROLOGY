@@ -31,7 +31,9 @@ QString exampleConfig()
 listen_address=127.0.0.1
 port=8123
 output_directory=
-max_cells=10000000
+; Largest terrain analysis in cells. 0 allows whatever fits into the free
+; memory, about 26 bytes per cell.
+max_cells=0
 ; DEM-dependent coupled simulations have a separate cap (4..100000000).
 ; Without DEM geometry or scenario forcing, explicit reservoir runs need no DEM.
 max_coupled_dem_cells=10000000
@@ -142,11 +144,12 @@ bool loadConfig(const QString &file_path, bool explicitly_requested,
         return false;
     }
     config->port = quint16(port);
-    const QString max_cells_text = settings.value(QStringLiteral("server/max_cells"), 10000000).toString();
+    const QString max_cells_text = settings.value(QStringLiteral("server/max_cells"), 0).toString();
     const qulonglong max_cells = max_cells_text.toULongLong(&valid);
-    if (!valid || max_cells < 4 || max_cells > 100000000)
+    if (!valid || (max_cells != 0 && max_cells < 4) || max_cells > Aowis::Hydrology::MaximumGridCells)
     {
-        *error = QStringLiteral("max_cells must be between 4 and 100000000");
+        *error = QStringLiteral("max_cells must be 0 or between 4 and %1")
+            .arg(qulonglong(Aowis::Hydrology::MaximumGridCells));
         return false;
     }
     config->maximum_cells = std::uint64_t(max_cells);
@@ -176,9 +179,10 @@ bool loadConfig(const QString &file_path, bool explicitly_requested,
     }
     const qulonglong active_cells = settings.value(
         QStringLiteral("server/max_active_terrain_cells"), 0).toString().toULongLong(&valid);
-    if (!valid || active_cells > 400000000ULL || (active_cells != 0 && active_cells < 4))
+    if (!valid || active_cells > Aowis::Hydrology::MaximumGridCells || (active_cells != 0 && active_cells < 4))
     {
-        *error = QStringLiteral("max_active_terrain_cells must be 0 or between 4 and 400000000");
+        *error = QStringLiteral("max_active_terrain_cells must be 0 or between 4 and %1")
+            .arg(qulonglong(Aowis::Hydrology::MaximumGridCells));
         return false;
     }
     config->max_active_terrain_cells = std::uint64_t(active_cells);

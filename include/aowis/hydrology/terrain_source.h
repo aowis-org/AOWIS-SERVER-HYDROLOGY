@@ -43,6 +43,11 @@ struct TerrainFetchMetrics
     double first_request_ms = 0.0;
     double fastest_request_ms = 0.0;
     double slowest_request_ms = 0.0;
+    std::uint64_t retried_requests = 0;
+    // Native patches in a zone with another sample spacing than the grid
+    // (GLO-30 widens its longitude spacing at 50, 60, 70, 80 and 85 degrees):
+    // Map sampled them at the cell centres instead.
+    std::uint64_t resampled_patches = 0;
 };
 
 struct TerrainBounds
@@ -50,20 +55,31 @@ struct TerrainBounds
     double west = 0.0, south = 0.0, east = 0.0, north = 0.0;
 };
 
+inline constexpr std::uint32_t MaximumCoarsening = 64;
+
+// The longitude spacing of GLO-30 samples at a latitude, in degrees; the
+// latitude spacing is one arc second everywhere.
+double glo30LongitudeStep(double latitude);
+
 // Probe Map's authoritative native grid, then include the original source vertices covering the analysis.
 // Returns geometry only; never allocates a full DEM. Worker-thread operation.
+// coarsening > 1 joins that many source samples per axis into one cell. The grid
+// then keeps to the source lattice and grows to whole cells.
 ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     const TerrainBounds &bounds, const QString &dataset, std::uint64_t maximum_cells,
-    const std::atomic<bool> &cancel_requested);
+    const std::atomic<bool> &cancel_requested, std::uint32_t coarsening = 1);
 
 // Uses Map's bounded source-precision raster contract for either transport.
-// Native mode returns the unchanged original elevation at each source sample.
+// Native mode returns the unchanged original elevation at each source sample,
+// or with coarsening > 1 the mean of the samples of each cell.
+// Requests that fail for a passing reason are repeated a few times.
 // No direct Copernicus requests and no second DEM provider implementation.
 // The optional metrics are local to this invocation; they are not thread-shared.
 ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,
                           const QString &dataset, const std::atomic<bool> &cancel_requested,
                           TerrainFetchMetrics *metrics = nullptr,
-                          bool native_aligned = false);
+                          bool native_aligned = false, std::uint32_t coarsening = 1,
+                          std::atomic<double> *finished_fraction = nullptr);
 
 }
 #endif

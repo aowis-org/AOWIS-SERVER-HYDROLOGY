@@ -66,6 +66,26 @@ int main()
         }
     assert(buildDepressionHierarchy(averaged).basins.empty());
 
+    // Three pits behind two separate saddles of the same height. Two of them
+    // are full and join at a saddle without any depth above it, the third is
+    // half empty: each pond has to be reconstructed by itself.
+    const auto chain = grid(7, 3, {
+        9,9,9,9,9,9,9,
+        9,1,5,2,5,3,9,
+        9,9,9,9,9,9,9
+    });
+    const auto chain_basins = buildDepressionHierarchy(chain);
+    std::vector<double> chain_rain(21, 0.0);
+    for (const DepressionBasin &basin : chain_basins.basins)
+        if (basin.child_indices.empty())
+            chain_rain[std::size_t(basin.minimum_cell)] = basin.capacity_at_spill_m3 *
+                (basin.minimum_cell == 12 ? 0.5 : 1.0);
+    const auto chain_depth = reconstructStaticInundation(chain, chain_basins,
+        redistributeRunoff(chain, chain_basins, chain_rain));
+    assert(chain_depth.status == InundationStatus::Available);
+    assert(near(chain_depth.depth_m[8], 4) && near(chain_depth.depth_m[10], 3));
+    assert(near(chain_depth.depth_m[12], 1));
+
     const ElevationGrid single = grid(3, 3, {
         15, 15, 15,
         15, 10, 15,

@@ -53,6 +53,9 @@ struct UtmCoordinate
 UtmCoordinate wgs84ToUtm(double longitude_deg, double latitude_deg);
 MapCoordinate utmToWgs84(const UtmCoordinate &utm);
 
+// Far beyond a global grid of one arc second; keeps signed 32-bit columns safe.
+inline constexpr std::uint32_t MaximumGridSide = 1U << 30;
+
 void validateRasterGeometry(const RasterGeometry &geometry,
                             std::uint32_t columns, std::uint32_t rows);
 MapCoordinate pixelCentre(const RasterGeometry &geometry,

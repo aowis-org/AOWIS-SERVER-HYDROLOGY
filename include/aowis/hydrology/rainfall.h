@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace Aowis::Hydrology
@@ -47,7 +48,7 @@ struct RainfallRunoff
 // memory or CPU. The input DEM must have the original, unmodified heights.
 RainfallRunoff calculateRainfallRunoff(
     const ElevationGrid &grid, const RainfallScenario &scenario,
-    std::uint64_t maximum_examined_cells = 500000,
+    std::uint64_t maximum_examined_cells = std::numeric_limits<std::uint64_t>::max(),
     const std::atomic<bool> *cancel_requested = nullptr);
 
 } // namespace Aowis::Hydrology

@@ -196,7 +196,7 @@ Typical settings (illustrative, not a recommended RAM budget for all machines):
 listen_address=127.0.0.1
 port=8123
 output_directory=
-max_cells=10000000
+max_cells=0
 max_concurrent_analyses=1
 max_outstanding_analyses=8
 max_active_terrain_cells=0
@@ -230,9 +230,11 @@ full-size `std::string` copy. Analysis workers and Map HTTP patch concurrency
 remain independently controlled. Embedded builds with
 `AOWIS_HYDROLOGY_BUILD_SERVER=OFF` do not require cpp-httplib.
 
-`max_cells` limits the size of each terrain analysis. The independent
+`max_cells` limits the size of each terrain analysis. Zero (the default) allows what
+fits into the free memory; storms additionally check memory and disk space before they
+start, see [large areas](docs/SAVED_STORMS.md#large-areas). The independent
 `max_active_terrain_cells` guard controls the **sum of cells in dispatched
-terrain workers** (zero inherits `max_cells`; explicit values 4..400 million).
+terrain workers** (zero inherits `max_cells`; explicit values from 4).
 An analysis larger than this running-cell budget is rejected before creating
 output. Accepted jobs that would exceed the budget remain in a FIFO queue
 until earlier workers finish. This is a **cell-count concurrency limit**,
@@ -338,8 +340,10 @@ The original sample coordinates are at their centres. New native jobs report
 `dem-vertex-quads` jobs retain their existing geometry and should be rerun.
 AOWIS-GUI maps the result onto original mesh quads for display only.
 Requests without `grid_mode` (or with `grid_mode: "requested"`) retain the
-existing resolution-based behavior. Mixed native spacing must be split into
-separate uniform-grid analyses; no interpolation fallback is performed.
+existing resolution-based behavior. Where the native spacing changes within an
+analysis (at 50°, 60°, 70° and 80°), the patches with the other spacing are resampled
+to that of the probed patch; `resampled_patches` in the job metrics counts them.
+`grid_coarsening` (1 to 64) calculates on the means of n × n native cells.
 
 Job submission returns a UUID. Statuses include queued, terrain fetch,
 analysis, basin processing, saving, completion, cancellation and failure.

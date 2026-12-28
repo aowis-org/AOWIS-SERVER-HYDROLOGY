@@ -47,8 +47,12 @@ struct AnalysisRequest
     double maximum_breach_excavation_m3 = 100000.0;
     std::uint32_t maximum_breach_candidates = 2000;
     bool native_aligned = false;  // Ignore resolution_m; use Map's native lattice.
+    // Native lattice only: each cell is the mean of this many source samples
+    // per axis (1..64). Larger cells make larger areas affordable.
+    std::uint32_t native_coarsening = 1;
 };
 
+namespace Internal { class CalculationSpeed; }
 struct CachedBasinHierarchy; // service-internal decoded hierarchy + UUID index
 
 // Used by standalone builds or tests to supply terrain without Map HTTP.
@@ -61,7 +65,10 @@ struct ServiceConfig
     SourceConfig source;
     QString output_directory;
     QString dataset = QStringLiteral("copernicus-glo30");
-    std::uint64_t maximum_cells = 10000000;
+    // Largest terrain analysis. Zero: whatever fits into the free memory.
+    std::uint64_t maximum_cells = 0;
+    // Memory to plan with instead of the free memory; zero measures it.
+    std::uint64_t maximum_memory_bytes = 0;
     // DEM-based coupled geometry/scenario forcing is an additional costly
     // workload. Keep its independently configurable ceiling explicit.
     std::uint64_t maximum_coupled_dem_cells = 10000000;
@@ -117,9 +124,15 @@ public:
     // Admission and queue state for status reporting, including in-flight
     // submissions that have reserved capacity but not yet published a job.
     QJsonObject terrainJobCapacity() const;
+    // Most cells an analysis can have now: maximum_cells or what fits into memory.
+    std::uint64_t maximumTerrainCells() const;
     bool cancel(const QString &id);
+    // stride > 1 gives an overview: one value per block of stride x stride
+    // cells (up to 64), taken from the cell in its middle, or for the
+    // upstream area the largest one.
     QByteArray rasterWindow(const QString &id, const QString &layer,
-                            int x, int y, int width, int height, QString *error) const;
+                            int x, int y, int width, int height, QString *error,
+                            int stride = 1) const;
     QByteArray catchment(const QString &id, int x, int y, QString *error) const;
     // Heavy full-grid catchments can be requested without occupying an HTTP
     // handler. Task state/masks are transient; masks are spooled to disk and
@@ -182,7 +195,7 @@ public:
                                  QString *error) const;
     QByteArray rainfallRunoffWindow(const QString &id, const QString &scenario_uuid,
                                     int x, int y, int width, int height,
-                                    QString *error) const;
+                                    QString *error, int stride = 1) const;
     // Static redistribution of a saved scenario. The first request calculates
     // and atomically caches an immutable result; later requests read only the
     // requested records, with integrity validation and cache repair. Basin
@@ -211,9 +224,10 @@ public:
                                       QString *error);
     QJsonObject staticInundationStatus(const QString &id, const QString &scenario_uuid,
                                        QString *error) const;
+    // With stride > 1 one value per block of cells: its largest depth.
     QByteArray staticInundationDepthWindow(const QString &id, const QString &scenario_uuid,
                                            int x, int y, int width, int height,
-                                           QString *error) const;
+                                           QString *error, int stride = 1) const;
     bool cancelStaticInundation(const QString &id, const QString &scenario_uuid,
                                 QString *error);
 
@@ -248,6 +262,9 @@ public:
     // Queues a calculation of the current settings. Does nothing when they are
     // already calculated or being calculated.
     QJsonObject calculateStorm(const QString &storm_id, QString *error);
+    // Time, memory and disk space calculating the storm now would take. Does
+    // not ask Map; the grid size follows from the known sample spacing.
+    QJsonObject stormEstimate(const QString &storm_id, QString *error) const;
     bool cancelStormCalculation(const QString &storm_id, QString *error);
 
     static QByteArray layerMime(const QString &layer);
@@ -326,7 +343,14 @@ private:
     void releaseTerrainLocked(const QString &id);
     void releaseScenarioLocked(const QString &id, const QString &scenario_uuid);
     void runStorm(const QSharedPointer<StormRun> &run);
-    void prepareStormTerrain(const QSharedPointer<StormRun> &run);
+    // Returns whether the terrain had to be calculated for this run.
+    bool prepareStormTerrain(const QSharedPointer<StormRun> &run);
+    void learnSpeed(const QSharedPointer<StormRun> &run, bool new_terrain);
+    double freeMemoryBytes() const;
+    QJsonObject stormEstimateJson(const QJsonObject &settings, const QString &reusable_terrain) const;
+    QString reusableTerrainLocked(const QJsonObject &settings) const;
+    void requireCapacity(const QJsonObject &settings, const QString &reusable_terrain) const;
+    QJsonObject stormProgress(const StormRun &run, const QJsonObject &terrain) const;
     void setStormStage(const QSharedPointer<StormRun> &run, const QString &stage);
     void finishStorm(const QSharedPointer<StormRun> &run, const QJsonObject &result,
                      const QString &failure);
@@ -337,6 +361,7 @@ private:
     // Decoded hierarchy with UUID index from the bounded cache. A cache miss
     // takes a heavy-query slot while decoding. Throws on failure or when busy.
     std::shared_ptr<const CachedBasinHierarchy> cachedHierarchy(const QSharedPointer<Job> &job) const;
+    void rememberScenarioDigests(const QString &id) const;
     void verifyRestoredArtifacts();
     void pruneCoupledTasksLocked();
     QJsonObject jobJson(const QSharedPointer<Job> &job) const;
@@ -348,6 +373,7 @@ private:
     QString jobDirectory(const QString &id) const;
 
     ServiceConfig config;
+    std::unique_ptr<Internal::CalculationSpeed> calculation_speed;
     mutable QMutex jobs_mutex;
     // Reserve scenario slots before CPU work, including synchronous callers.
     mutable QMutex rainfall_creation_mutex;

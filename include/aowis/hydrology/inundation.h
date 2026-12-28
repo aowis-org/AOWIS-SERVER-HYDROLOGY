@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace Aowis::Hydrology
@@ -50,13 +51,13 @@ struct StaticInundation
 // allocation_assumed. At a formed merge, computes one connected pond surface.
 // If volume cannot be assigned consistently to either case, returns
 // UnresolvedPartialMerge with an EMPTY raster. Source DEM and redistribution must
-// describe the same analysis. A cell budget bounds memory and computation;
+// describe the same analysis. An optional cell budget bounds memory and computation;
 // this is presently an in-process C++ API, not a persisted REST layer.
 StaticInundation reconstructStaticInundation(
     const ElevationGrid &original_dem,
     const DepressionHierarchy &hierarchy,
     const RunoffRedistribution &redistribution,
-    std::uint64_t maximum_visited_cells = 2000000,
+    std::uint64_t maximum_visited_cells = std::numeric_limits<std::uint64_t>::max(),
     const std::atomic<bool> *cancel_requested = nullptr);
 
 } // namespace Aowis::Hydrology

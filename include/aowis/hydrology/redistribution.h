@@ -126,5 +126,12 @@ RunoffRedistribution redistributeRunoff(
     const std::vector<double> &runoff_volume_m3,
     const std::atomic<bool> *cancel_requested = nullptr);
 
+// Same, but works in the given raster instead of a copy (8 bytes per cell).
+RunoffRedistribution redistributeRunoff(
+    const ElevationGrid &original_dem,
+    const DepressionHierarchy &hierarchy,
+    std::vector<double> &&runoff_volume_m3,
+    const std::atomic<bool> *cancel_requested = nullptr);
+
 } // namespace Aowis::Hydrology
 #endif

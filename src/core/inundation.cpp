@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <queue>
 #include <stdexcept>
 #include <utility>
 
@@ -27,48 +26,45 @@ bool nearVolume(double left, double right)
     return std::abs(left - right) <= 1e-7 * std::max({1.0, std::abs(left), std::abs(right)});
 }
 
+// The elevation raster holds floats and rows share a cell area, so eight bytes
+// per cell are enough even for a lake basin of a hundred million cells.
 struct Cell
 {
-    std::uint64_t index = 0;
-    double height = 0.0;
-    double area = 0.0;
+    std::uint32_t index = 0;
+    float height = 0.0f;
 };
 
 // Enumerate the pre-spill connected basin ONCE. This includes both sides of
 // any already formed saddle, but not the spill saddle itself or an exterior
 // cell. Do not use conditioned (possibly breached) elevations here.
-std::vector<Cell> connectedBelowSpill(
+// Basins below their spill elevations never overlap, so all share "visited".
+void connectedBelowSpill(
     const ElevationGrid &dem, const DepressionBasin &basin,
-    std::vector<std::uint32_t> &visited, std::uint32_t stamp,
-    std::vector<double> &row_areas,
+    std::vector<bool> &visited, std::vector<double> &row_areas,
+    std::vector<Cell> &result,
     std::uint64_t *budget, const std::atomic<bool> *cancel_requested)
 {
     const std::uint64_t count = std::uint64_t(dem.columns) * dem.rows;
     if (basin.minimum_cell >= count ||
         !(double(dem.elevations_m[std::size_t(basin.minimum_cell)]) < basin.spill_elevation_m))
         throw std::invalid_argument("Basin minimum is not below its spill elevation");
-    std::vector<Cell> result;
-    std::queue<std::uint64_t> ready;
-    ready.push(basin.minimum_cell);
-    visited[std::size_t(basin.minimum_cell)] = stamp;
-    while (!ready.empty())
+    result.assign(1, {std::uint32_t(basin.minimum_cell),
+                      dem.elevations_m[std::size_t(basin.minimum_cell)]});
+    visited[std::size_t(basin.minimum_cell)] = true;
+    for (std::size_t at = 0; at < result.size(); ++at)
     {
-        if (result.size() % 4096 == 0) checkCancellation(cancel_requested);
+        if (at % 4096 == 0) checkCancellation(cancel_requested);
         if (*budget == 0)
             throw std::runtime_error("Static inundation cell budget exceeded");
         --*budget;
-        const std::uint64_t index = ready.front();
-        ready.pop();
-        const double height = dem.elevations_m[std::size_t(index)];
-        // Geodesic cell areas are constant along a row and expensive
-        // (~2 us each); evaluate each row once for the whole reconstruction.
-        double &area = row_areas[std::size_t(index / dem.columns)];
-        if (std::isnan(area))
-            area = rasterRowCellAreaM2(dem.geometry, dem.columns,
-                std::uint32_t(index / dem.columns));
-        result.push_back({index, height, area});
+        const std::uint64_t index = result[at].index;
         const std::int64_t x = std::int64_t(index % dem.columns);
         const std::int64_t y = std::int64_t(index / dem.columns);
+        // Geodesic cell areas are constant along a row and expensive
+        // (~2 us each); evaluate each row once for the whole reconstruction.
+        double &area = row_areas[std::size_t(y)];
+        if (std::isnan(area))
+            area = rasterRowCellAreaM2(dem.geometry, dem.columns, std::uint32_t(y));
         for (int direction = 0; direction < 8; ++direction)
         {
             const std::int64_t nx = x + Dx[direction];
@@ -76,23 +72,26 @@ std::vector<Cell> connectedBelowSpill(
             if (nx < 0 || ny < 0 || nx >= dem.columns || ny >= dem.rows)
                 continue;
             const std::uint64_t next = std::uint64_t(ny) * dem.columns + std::uint64_t(nx);
-            if (visited[std::size_t(next)] == stamp ||
-                !(double(dem.elevations_m[std::size_t(next)]) < basin.spill_elevation_m))
+            const float height = dem.elevations_m[std::size_t(next)];
+            if (visited[std::size_t(next)] || !(double(height) < basin.spill_elevation_m))
                 continue;
-            visited[std::size_t(next)] = stamp;
-            ready.push(next);
+            visited[std::size_t(next)] = true;
+            result.push_back({std::uint32_t(next), height});
         }
     }
-    return result;
 }
 
 // Exact piecewise-linear inversion of V(h) = sum(area_i * max(0,h-z_i)).
 // No iterative basin flood or floating-point cancellation of absolute level
 // times total area. Height groups are deterministic for identical DEM input.
-double levelForVolume(std::vector<Cell> &cells, double volume, double spill)
+double levelForVolume(std::vector<Cell> &cells, std::uint32_t columns,
+                      const std::vector<double> &row_areas, double volume, double spill,
+                      const std::atomic<bool> *cancel_requested)
 {
-    std::sort(cells.begin(), cells.end(), [](const Cell &left, const Cell &right)
+    std::uint32_t comparisons = 0;
+    std::sort(cells.begin(), cells.end(), [&](const Cell &left, const Cell &right)
     {
+        if ((++comparisons & 0xFFFFFU) == 0) checkCancellation(cancel_requested);
         return left.height == right.height ? left.index < right.index :
             left.height < right.height;
     });
@@ -109,7 +108,7 @@ double levelForVolume(std::vector<Cell> &cells, double volume, double spill)
         cumulative_volume += additional;
         level = next_height;
         while (index < cells.size() && cells[index].height == next_height)
-            cumulative_area += cells[index++].area;
+            cumulative_area += row_areas[std::size_t(cells[index++].index / columns)];
     }
     if (cumulative_area <= 0.0)
         throw std::runtime_error("Invalid basin area");
@@ -212,7 +211,11 @@ StaticInundation reconstructStaticInundation(
             if (!nearVolume(substate.stored_in_subtree_m3, subbasin.capacity_at_spill_m3))
                 children_full = false;
         }
-        if (children_full && state.stored_in_subtree_m3 +
+        // Two separate saddles of the same elevation leave a parent between
+        // them without any depth of its own; its ponds touch at a single level
+        // and are not connected below it, so they are reconstructed one by one.
+        const bool has_depth = basin.spill_elevation_m > basin.formation_elevation_m;
+        if (has_depth && children_full && state.stored_in_subtree_m3 +
             1e-7 * std::max(1.0, saddle_capacity) >= saddle_capacity)
         {
             active_basins.push_back(index);
@@ -223,7 +226,7 @@ StaticInundation reconstructStaticInundation(
             // The merge saddle was not reached: reconstruct each wet child
             // independently. The specific distribution among them is inherited
             // from the deterministic, non-hydrodynamic runoff allocation.
-            result.allocation_assumed = true;
+            if (!children_full) result.allocation_assumed = true;
             for (const std::uint64_t child : basin.child_indices)
                 pending.push_back(child);
         }
@@ -236,33 +239,31 @@ StaticInundation reconstructStaticInundation(
         result.allocation_assumed = false;
         return result; // No depth image for an unaccounted parent storage volume.
     }
-    if (count > maximum_visited_cells)
+    if (count > maximum_visited_cells || count > MaximumGridCells)
         throw std::runtime_error("Static inundation raster exceeds cell budget");
     result.depth_m.assign(std::size_t(count), 0.0f);
-    std::vector<std::uint32_t> visited(std::size_t(count), 0);
+    std::vector<bool> visited(std::size_t(count), false);
     std::vector<double> row_areas(std::size_t(original_dem.rows),
                                   std::numeric_limits<double>::quiet_NaN());
-    std::uint32_t stamp = 0;
+    std::vector<Cell> cells;
     std::uint64_t budget = maximum_visited_cells;
     for (const std::uint64_t root_index : active_basins)
     {
         checkCancellation(cancel_requested);
-        if (stamp == std::numeric_limits<std::uint32_t>::max())
-            throw std::runtime_error("Too many active inundation basins");
-        ++stamp;
         const DepressionBasin &basin = hierarchy.basins[std::size_t(root_index)];
         const BasinRedistributionState &state = redistribution.basins[std::size_t(root_index)];
-        std::vector<Cell> cells = connectedBelowSpill(original_dem, basin, visited, stamp,
-            row_areas, &budget, cancel_requested);
+        connectedBelowSpill(original_dem, basin, visited, row_areas, cells,
+            &budget, cancel_requested);
         double capacity = 0.0;
         for (const Cell &cell : cells)
-            capacity += (basin.spill_elevation_m - cell.height) * cell.area;
+            capacity += (basin.spill_elevation_m - cell.height) *
+                row_areas[std::size_t(cell.index / original_dem.columns)];
         if (!nearVolume(capacity, basin.capacity_at_spill_m3))
             throw std::invalid_argument("Connected DEM basin volume disagrees with hierarchy");
-        const double level = levelForVolume(cells, state.stored_in_subtree_m3,
-                                           basin.spill_elevation_m);
+        const double level = levelForVolume(cells, original_dem.columns, row_areas,
+            state.stored_in_subtree_m3, basin.spill_elevation_m, cancel_requested);
         if (!basin.child_indices.empty() &&
-            level + 1e-9 < basin.formation_elevation_m)
+            level + 1e-6 < basin.formation_elevation_m)
             throw std::invalid_argument("Merged basin water surface is below its formation saddle");
         BasinWaterSurface surface;
         surface.basin_index = root_index;
@@ -279,9 +280,10 @@ StaticInundation reconstructStaticInundation(
             if (depth > std::numeric_limits<float>::max())
                 throw std::runtime_error("Inundation depth exceeds float32 range");
             result.depth_m[std::size_t(cell.index)] = float(depth);
-            physically_stored_m3 += depth * cell.area;
-            raster_stored_m3 += double(result.depth_m[std::size_t(cell.index)]) * cell.area;
-            surface.inundated_area_m2 += cell.area;
+            const double area = row_areas[std::size_t(cell.index / original_dem.columns)];
+            physically_stored_m3 += depth * area;
+            raster_stored_m3 += double(result.depth_m[std::size_t(cell.index)]) * area;
+            surface.inundated_area_m2 += area;
             ++surface.inundated_cells;
         }
         if (!nearVolume(physically_stored_m3, state.stored_in_subtree_m3) ||

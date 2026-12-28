@@ -7,6 +7,7 @@
 // any more is removed right away; interrupted leftovers go on the next start.
 #include <aowis/hydrology/service.h>
 
+#include "calculation_estimate.h"
 #include "scenario_pin.h"
 #include "service_limits.h"
 
@@ -22,8 +23,10 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -39,6 +42,12 @@ struct AnalysisService::StormRun
     QString job_id;
     QString scenario_id;
     std::atomic<bool> cancelled {false};
+    std::chrono::steady_clock::time_point started {};
+    std::chrono::steady_clock::time_point stage_started {};
+    // What was expected at the start, and how long the stages really took.
+    Internal::CalculationSize size;
+    Internal::StepSeconds expected {};
+    Internal::StepSeconds taken {};
 };
 
 struct AnalysisService::Storm
@@ -49,7 +58,8 @@ struct AnalysisService::Storm
     QString created_at;
     QString updated_at;
     // geometry, depth_mm, duration_seconds, effective_runoff_fraction,
-    // grid_mode and, for the requested grid, resolution_m.
+    // grid_mode and, for the requested grid, resolution_m. A native grid of
+    // joined samples also has grid_coarsening.
     QJsonObject settings;
     // Why the last calculation failed; cleared by the next one or by an edit.
     QString error;
@@ -68,6 +78,7 @@ constexpr qint64 MaximumStormFileBytes = 4 * Internal::MaximumScenarioManifestBy
 const QString Geometry = QStringLiteral("geometry");
 const QString GridMode = QStringLiteral("grid_mode");
 const QString Resolution = QStringLiteral("resolution_m");
+const QString Coarsening = QStringLiteral("grid_coarsening");
 const QString JobId = QStringLiteral("job_id");
 const QString ScenarioId = QStringLiteral("scenario_id");
 const QString Settings = QStringLiteral("settings");
@@ -138,8 +149,55 @@ AnalysisRequest terrainRequest(const QJsonObject &settings, const QString &datas
     request.east = std::min(180.0, east + longitude_margin);
     request.north = std::min(85.0, north + latitude_margin);
     request.native_aligned = settings.value(GridMode).toString() == QStringLiteral("native");
-    if (!request.native_aligned) request.resolution_m = settings.value(Resolution).toDouble();
+    if (request.native_aligned)
+        request.native_coarsening = std::uint32_t(settings.value(Coarsening).toInt(1));
+    else request.resolution_m = settings.value(Resolution).toDouble();
     return request;
+}
+
+// The grid Map will most likely deliver for the request.
+Internal::CalculationSize expectedSize(const AnalysisRequest &request)
+{
+    constexpr double metres_per_degree = 111195.08;
+    double longitude_step = 1.0 / 3600.0;
+    double latitude_step = 1.0 / 3600.0;
+    if (!request.native_aligned)
+    {
+        const double latitude = (request.south + request.north) * 0.5 * std::numbers::pi / 180.0;
+        latitude_step = request.resolution_m / metres_per_degree;
+        longitude_step = latitude_step / std::cos(latitude);
+    }
+    else if (request.dataset == QStringLiteral("copernicus-glo30"))
+    {
+        // The finest spacing within the area; see resolveNativeTerrainGeometry().
+        const double finest = request.south <= 0.0 && request.north >= 0.0 ? 0.0
+            : std::min(std::abs(request.south), std::abs(request.north));
+        longitude_step = glo30LongitudeStep(finest);
+    }
+    Internal::CalculationSize size;
+    size.coarsening = request.native_coarsening;
+    size.columns = std::uint64_t(std::ceil(
+        (request.east - request.west) / (longitude_step * size.coarsening))) + 1;
+    size.rows = std::uint64_t(std::ceil(
+        (request.north - request.south) / (latitude_step * size.coarsening))) + 1;
+    return size;
+}
+
+double sum(const Internal::StepSeconds &seconds, std::size_t first = 0,
+           std::size_t last = Internal::StepCount)
+{
+    return std::accumulate(seconds.begin() + std::ptrdiff_t(first),
+                           seconds.begin() + std::ptrdiff_t(last), 0.0);
+}
+
+double &secondsOf(Internal::StepSeconds &seconds, Internal::Step step)
+{
+    return seconds[std::size_t(step)];
+}
+
+QString gigabytes(double bytes)
+{
+    return QString::number(bytes / 1.0e9, 'f', bytes < 1.0e10 ? 1 : 0);
 }
 
 // Identifies a terrain analysis: storms with equal objects share it.
@@ -152,6 +210,7 @@ QJsonObject terrainIdentity(const AnalysisRequest &request)
         {QStringLiteral("fill_depressions"), request.fill_depressions},
         {GridMode, request.native_aligned ? QStringLiteral("native") : QStringLiteral("requested")}};
     if (!request.native_aligned) identity.insert(Resolution, request.resolution_m);
+    if (request.native_coarsening > 1) identity.insert(Coarsening, int(request.native_coarsening));
     return identity;
 }
 
@@ -159,7 +218,7 @@ QJsonObject terrainIdentity(const AnalysisRequest &request)
 QJsonObject changedSettings(QJsonObject settings, const QJsonObject &changes)
 {
     for (const QString &field : {QStringLiteral("depth_mm"), QStringLiteral("duration_seconds"),
-                                 QStringLiteral("effective_runoff_fraction"), GridMode, Resolution})
+                                 QStringLiteral("effective_runoff_fraction"), GridMode, Resolution, Coarsening})
         if (changes.contains(field)) settings.insert(field, changes.value(field));
     if (changes.contains(Geometry))
     {
@@ -177,9 +236,18 @@ QJsonObject changedSettings(QJsonObject settings, const QJsonObject &changes)
         if (changes.contains(Resolution))
             throw std::invalid_argument("Invalid storm: the native grid does not accept resolution_m");
         settings.remove(Resolution);
+        const QJsonValue coarsening = settings.value(Coarsening);
+        if (!coarsening.isUndefined() && (!coarsening.isDouble() || coarsening.toInt(-1) < 1 ||
+            coarsening.toInt() > int(MaximumCoarsening) || coarsening.toInt() != coarsening.toDouble()))
+            throw std::invalid_argument("Invalid storm grid_coarsening");
+        // Not stored, so that settings saved before this field stay equal.
+        if (coarsening.toInt(1) == 1) settings.remove(Coarsening);
     }
     else if (mode == QStringLiteral("requested"))
     {
+        if (changes.value(Coarsening).toInt(1) != 1)
+            throw std::invalid_argument("Invalid storm: only the native grid accepts grid_coarsening");
+        settings.remove(Coarsening);
         if (!settings.contains(Resolution)) settings.insert(Resolution, 30.0);
         const double resolution = settings.value(Resolution).toDouble(-1.0);
         if (!(resolution >= 30.0 && resolution <= 5000.0))
@@ -210,7 +278,7 @@ void requireKnownFields(const QJsonObject &request)
 {
     static const QStringList known{QStringLiteral("name"), QStringLiteral("project_id"), Geometry,
         QStringLiteral("depth_mm"), QStringLiteral("duration_seconds"),
-        QStringLiteral("effective_runoff_fraction"), GridMode, Resolution};
+        QStringLiteral("effective_runoff_fraction"), GridMode, Resolution, Coarsening};
     for (const QString &field : request.keys())
         if (!known.contains(field))
             throw std::invalid_argument(QStringLiteral("Invalid storm field: %1").arg(field).toStdString());
@@ -363,10 +431,8 @@ QJsonObject AnalysisService::stormJsonLocked(const Storm &storm, bool summary) c
         state = QStringLiteral("calculating");
         problem.clear();
         // The terrain stage takes longest; pass on what its job is doing.
-        const QString detail = storm.run->stage == QStringLiteral("terrain")
-            ? job(storm.run->job_id).value(QStringLiteral("state")).toString() : QString();
-        calculation = QJsonObject{{QStringLiteral("stage"), storm.run->stage},
-                                  {QStringLiteral("detail"), detail}};
+        calculation = stormProgress(*storm.run, storm.run->stage == QStringLiteral("terrain")
+            ? job(storm.run->job_id) : QJsonObject());
     }
     else if (!problem.isEmpty())
         state = QStringLiteral("failed");
@@ -402,6 +468,66 @@ QJsonObject AnalysisService::stormJsonLocked(const Storm &storm, bool summary) c
         json.insert(QStringLiteral("result"), result);
     }
     else json.insert(QStringLiteral("result"), QJsonValue::Null);
+    return json;
+}
+
+QJsonObject AnalysisService::stormProgress(const StormRun &run, const QJsonObject &terrain) const
+{
+    using Internal::Step;
+    const QString detail = terrain.value(QStringLiteral("state")).toString();
+    // Checking the finished result counts as the last stage.
+    const QString stage = run.stage == QStringLiteral("finishing") ? QStringLiteral("inundation") : run.stage;
+    QJsonObject json{{QStringLiteral("stage"), stage}, {QStringLiteral("detail"), detail}};
+    if (run.stage == QStringLiteral("queued"))
+    {
+        json.insert(QStringLiteral("progress"), 0.0);
+        return json;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    Step step = Step::FetchTerrain;
+    double step_elapsed = terrain.value(QStringLiteral("state_seconds")).toDouble();
+    double fraction = -1.0; // unknown
+    if (run.stage == QStringLiteral("terrain"))
+    {
+        const bool basins_done = terrain.value(QStringLiteral("stage_timings_ms")).toObject()
+            .contains(QStringLiteral("depression_hierarchy"));
+        if (detail == QStringLiteral("analyzing")) step = Step::AnalyzeTerrain;
+        else if (detail == QStringLiteral("saving") && !basins_done) step = Step::SaveTerrain;
+        else if (detail == QStringLiteral("analyzing-basins")) step = Step::AnalyzeBasins;
+        else if (basins_done)
+        {
+            step = Step::AnalyzeBasins;
+            fraction = 1.0;
+        }
+        else fraction = terrain.value(QStringLiteral("fetched_fraction")).toDouble();
+    }
+    else
+    {
+        step = run.stage == QStringLiteral("rainfall") ? Step::Rainfall
+            : run.stage == QStringLiteral("redistribution") ? Step::Redistribution : Step::Inundation;
+        step_elapsed = std::chrono::duration<double>(now - run.stage_started).count();
+    }
+    const double expected = run.expected[std::size_t(step)];
+    double remaining = 0.0;
+    if (step == Step::FetchTerrain)
+        // The first patches say more than the estimate as soon as there are some.
+        remaining = fraction > 0.02 ? step_elapsed * (1.0 - fraction) / fraction
+                                    : std::max(0.0, expected - step_elapsed);
+    else if (fraction < 0.0)
+    {
+        // Approaches the end without reaching it when a step takes longer.
+        const double share = expected > 0.0 ? step_elapsed / expected : 1.0;
+        fraction = share < 0.8 ? share : 1.0 - 0.2 * std::exp(-(share - 0.8) / 0.2);
+        remaining = std::max(expected * (1.0 - fraction), 0.0);
+    }
+    const double total = sum(run.expected);
+    if (total > 0.0)
+        json.insert(QStringLiteral("progress"), std::clamp(
+            (sum(run.expected, 0, std::size_t(step)) + fraction * expected) / total, 0.0, 1.0));
+    json.insert(QStringLiteral("elapsed_seconds"),
+                std::chrono::duration<double>(now - run.started).count());
+    json.insert(QStringLiteral("remaining_seconds"),
+                remaining + sum(run.expected, std::size_t(step) + 1));
     return json;
 }
 
@@ -537,6 +663,118 @@ bool AnalysisService::deleteStorm(const QString &storm_id, QString *error)
 
 // --- Calculation ------------------------------------------------------------------
 
+QString AnalysisService::reusableTerrainLocked(const QJsonObject &settings) const
+{
+    for (const QString &id : stormTerrains(terrainIdentity(
+             terrainRequest(settings, this->config.dataset))))
+        if (referencedScenariosLocked(id).size() < MaximumScenariosPerTerrain) return id;
+    return {};
+}
+
+QJsonObject AnalysisService::stormEstimateJson(const QJsonObject &settings,
+                                               const QString &reusable_terrain) const
+{
+    const AnalysisRequest request = terrainRequest(settings, this->config.dataset);
+    const double memory = freeMemoryBytes();
+    const double disk = Internal::availableDiskBytes(this->config.output_directory);
+    const double maximum_cells = double(this->config.maximum_cells != 0
+        ? this->config.maximum_cells : MaximumGridCells);
+    // Why a grid cannot be calculated; empty if it can.
+    const auto obstacle = [&](std::uint64_t cells)
+    {
+        if (double(cells) > maximum_cells) return QStringLiteral("cells");
+        if (memory > 0.0 && Internal::requiredMemoryBytes(cells) > memory)
+            return QStringLiteral("memory");
+        if (disk > 0.0 && Internal::requiredDiskBytes(cells) > disk) return QStringLiteral("disk");
+        return QString();
+    };
+    Internal::CalculationSize size = expectedSize(request);
+    const QJsonObject terrain = reusable_terrain.isEmpty() ? QJsonObject() : job(reusable_terrain);
+    if (!terrain.isEmpty())
+    {
+        size.columns = std::uint64_t(terrain.value(QStringLiteral("columns")).toDouble());
+        size.rows = std::uint64_t(terrain.value(QStringLiteral("rows")).toDouble());
+    }
+    Internal::StepSeconds seconds = this->calculation_speed->estimate(size);
+    if (!terrain.isEmpty())
+        std::fill_n(seconds.begin(), std::size_t(Internal::Step::Rainfall), 0.0);
+    const QString problem = obstacle(size.cells());
+    QJsonValue suggestion = QJsonValue::Null;
+    if (!problem.isEmpty() && request.native_aligned)
+        for (const std::uint32_t coarsening : {2U, 3U, 4U, 6U, 10U, 20U, 30U, 60U})
+        {
+            if (coarsening <= request.native_coarsening) continue;
+            AnalysisRequest coarser = request;
+            coarser.native_coarsening = coarsening;
+            if (!obstacle(expectedSize(coarser).cells()).isEmpty()) continue;
+            suggestion = int(coarsening);
+            break;
+        }
+    // Cells are as high as one arc second per sample, and narrower.
+    constexpr double metres_per_arc_second = 30.887;
+    return QJsonObject{
+        {QStringLiteral("columns"), double(size.columns)},
+        {QStringLiteral("rows"), double(size.rows)},
+        {QStringLiteral("cells"), double(size.cells())},
+        {QStringLiteral("cell_size_m"), request.native_aligned
+            ? metres_per_arc_second * size.coarsening : request.resolution_m},
+        {QStringLiteral("seconds"), sum(seconds)},
+        {QStringLiteral("terrain_seconds"), secondsOf(seconds, Internal::Step::FetchTerrain)},
+        {QStringLiteral("measured"), this->calculation_speed->measured()},
+        {QStringLiteral("terrain_ready"), !terrain.isEmpty()},
+        {QStringLiteral("memory_bytes"), Internal::requiredMemoryBytes(size.cells())},
+        {QStringLiteral("memory_available_bytes"), memory > 0.0 ? QJsonValue(memory)
+                                                                : QJsonValue(QJsonValue::Null)},
+        {QStringLiteral("disk_bytes"), Internal::requiredDiskBytes(size.cells())},
+        {QStringLiteral("disk_available_bytes"), disk > 0.0 ? QJsonValue(disk)
+                                                            : QJsonValue(QJsonValue::Null)},
+        {QStringLiteral("maximum_cells"), maximum_cells},
+        {QStringLiteral("feasible"), problem.isEmpty()},
+        {QStringLiteral("obstacle"), problem},
+        {QStringLiteral("suggested_grid_coarsening"), suggestion}
+    };
+}
+
+QJsonObject AnalysisService::stormEstimate(const QString &storm_id, QString *error) const
+{
+    if (error != nullptr) error->clear();
+    try
+    {
+        QMutexLocker locker(&this->storms_mutex);
+        const QSharedPointer<Storm> storm = this->storm_map.value(storm_id);
+        if (!storm) throw std::invalid_argument("Unknown storm");
+        if (!storm->settings.contains(Geometry))
+            throw std::invalid_argument("Invalid storm: draw a rainfall area first");
+        return stormEstimateJson(storm->settings, reusableTerrainLocked(storm->settings));
+    }
+    catch (const std::exception &problem) { setError(error, problem); }
+    return {};
+}
+
+void AnalysisService::requireCapacity(const QJsonObject &settings,
+                                      const QString &reusable_terrain) const
+{
+    const QJsonObject estimate = stormEstimateJson(settings, reusable_terrain);
+    const QString obstacle = estimate.value(QStringLiteral("obstacle")).toString();
+    if (obstacle.isEmpty()) return;
+    const auto number = [&estimate](const char *field)
+    {
+        return estimate.value(QLatin1String(field)).toDouble();
+    };
+    if (obstacle == QStringLiteral("cells"))
+        throw std::runtime_error((number("maximum_cells") < double(MaximumGridCells)
+            ? QStringLiteral("Storm too large: %1 million cells, but max_cells in the server configuration allows %2 million")
+            : QStringLiteral("Storm too large: %1 million cells, but at most %2 million can be calculated at once"))
+            .arg(number("cells") / 1.0e6, 0, 'f', 1).arg(number("maximum_cells") / 1.0e6, 0, 'f', 1)
+            .toStdString());
+    const bool memory = obstacle == QStringLiteral("memory");
+    throw std::runtime_error(QStringLiteral("Storm too large: it needs about %1 GB of %2, but only %3 GB are free")
+        .arg(gigabytes(number(memory ? "memory_bytes" : "disk_bytes")),
+             memory ? QStringLiteral("memory") : QStringLiteral("disk space"),
+             gigabytes(number(memory ? "memory_available_bytes" : "disk_available_bytes")))
+        .toStdString());
+}
+
 QJsonObject AnalysisService::calculateStorm(const QString &storm_id, QString *error)
 {
     if (error != nullptr) error->clear();
@@ -552,6 +790,8 @@ QJsonObject AnalysisService::calculateStorm(const QString &storm_id, QString *er
             storm->result.value(Settings).toObject() == storm->settings &&
             resultUsableLocked(*storm);
         if (calculating || ready) return stormJsonLocked(*storm);
+        // Say so now rather than after the terrain has been fetched.
+        requireCapacity(storm->settings, reusableTerrainLocked(storm->settings));
 
         Storm changed = *storm;
         changed.error.clear();
@@ -603,29 +843,41 @@ void AnalysisService::setStormStage(const QSharedPointer<StormRun> &run, const Q
 {
     if (run->cancelled.load()) throw std::runtime_error("Storm calculation canceled");
     QMutexLocker locker(&this->storms_mutex);
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - run->stage_started).count();
+    if (run->stage == QStringLiteral("rainfall"))
+        secondsOf(run->taken, Internal::Step::Rainfall) = seconds;
+    else if (run->stage == QStringLiteral("redistribution"))
+        secondsOf(run->taken, Internal::Step::Redistribution) = seconds;
+    else if (run->stage == QStringLiteral("inundation"))
+        secondsOf(run->taken, Internal::Step::Inundation) = seconds;
     run->stage = stage;
+    run->stage_started = now;
 }
 
-void AnalysisService::prepareStormTerrain(const QSharedPointer<StormRun> &run)
+bool AnalysisService::prepareStormTerrain(const QSharedPointer<StormRun> &run)
 {
     const AnalysisRequest request = terrainRequest(run->settings, this->config.dataset);
     const QJsonObject identity = terrainIdentity(request);
     while (true)
     {
+        bool submitted = false;
         setStormStage(run, QStringLiteral("terrain"));
         QString problem;
         {
             // Holding the lock keeps a terrain from being removed between
             // finding or submitting it and marking it as used by this run.
             QMutexLocker locker(&this->storms_mutex);
-            run->job_id.clear();
-            for (const QString &id : stormTerrains(identity))
-                if (referencedScenariosLocked(id).size() < MaximumScenariosPerTerrain)
-                {
-                    run->job_id = id;
-                    break;
-                }
-            if (run->job_id.isEmpty()) run->job_id = submitJob(request, identity, &problem);
+            run->job_id = reusableTerrainLocked(run->settings);
+            run->size = expectedSize(request);
+            run->expected = this->calculation_speed->estimate(run->size);
+            if (!run->job_id.isEmpty())
+                std::fill_n(run->expected.begin(), std::size_t(Internal::Step::Rainfall), 0.0);
+            else
+            {
+                run->job_id = submitJob(request, identity, &problem);
+                submitted = true;
+            }
         }
         if (run->job_id.isEmpty())
         {
@@ -641,7 +893,7 @@ void AnalysisService::prepareStormTerrain(const QSharedPointer<StormRun> &run)
             const bool verifying = terrain.value(QStringLiteral("artifact_verification"))
                 .toString() == QStringLiteral("pending");
             if (this->stopping.load()) throw std::runtime_error("Storm calculation canceled");
-            if (state == QStringLiteral("completed") && !verifying) return;
+            if (state == QStringLiteral("completed") && !verifying) return submitted;
             if (state == QStringLiteral("completed") && run->cancelled.load())
                 throw std::runtime_error("Storm calculation canceled");
             if (state.isEmpty()) throw std::runtime_error("Storm terrain analysis is missing");
@@ -660,18 +912,47 @@ void AnalysisService::prepareStormTerrain(const QSharedPointer<StormRun> &run)
     }
 }
 
+void AnalysisService::learnSpeed(const QSharedPointer<StormRun> &run, bool new_terrain)
+{
+    const QJsonObject terrain = job(run->job_id);
+    Internal::CalculationSize size = run->size;
+    size.columns = std::uint64_t(terrain.value(QStringLiteral("columns")).toDouble());
+    size.rows = std::uint64_t(terrain.value(QStringLiteral("rows")).toDouble());
+    Internal::StepSeconds taken = run->taken;
+    if (new_terrain)
+    {
+        const QJsonObject timings = terrain.value(QStringLiteral("stage_timings_ms")).toObject();
+        const auto seconds = [&timings](const char *name)
+        {
+            return timings.value(QLatin1String(name)).toDouble() / 1000.0;
+        };
+        secondsOf(taken, Internal::Step::FetchTerrain) = seconds("terrain_fetch");
+        secondsOf(taken, Internal::Step::AnalyzeTerrain) = seconds("d8_analysis");
+        secondsOf(taken, Internal::Step::SaveTerrain) = seconds("raster_persistence");
+        secondsOf(taken, Internal::Step::AnalyzeBasins) =
+            seconds("depression_hierarchy") + seconds("basin_persistence");
+    }
+    this->calculation_speed->learn(size, taken);
+}
+
 void AnalysisService::runStorm(const QSharedPointer<StormRun> &run)
 {
     {
         QMutexLocker locker(&this->storms_mutex);
         if (run->cancelled.load()) return; // no longer attached to its storm
         this->active_storm_run = run;
+        run->started = run->stage_started = std::chrono::steady_clock::now();
     }
     QJsonObject result;
     QString failure;
     try
     {
-        prepareStormTerrain(run);
+        {
+            // Memory or disk space can have become scarce while it was waiting.
+            QMutexLocker locker(&this->storms_mutex);
+            requireCapacity(run->settings, reusableTerrainLocked(run->settings));
+        }
+        const bool new_terrain = prepareStormTerrain(run);
         setStormStage(run, QStringLiteral("rainfall"));
         {
             // Remember the finished terrain: it is the expensive part, and a
@@ -707,6 +988,9 @@ void AnalysisService::runStorm(const QSharedPointer<StormRun> &run)
         {
             calculateStaticInundation(run->job_id, run->scenario_id, &run->cancelled);
         });
+
+        setStormStage(run, QStringLiteral("finishing"));
+        learnSpeed(run, new_terrain);
 
         const QJsonObject water = staticInundationStatus(run->job_id, run->scenario_id, &problem);
         if (!water.value(QStringLiteral("cache_ready")).toBool())

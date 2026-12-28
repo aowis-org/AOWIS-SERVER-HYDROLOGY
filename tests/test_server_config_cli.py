@@ -106,7 +106,7 @@ class ServerConfigurationCliTests(unittest.TestCase):
     def test_active_terrain_cell_budget_validation(self):
         target = self.root / "active-cells.ini"
         for setting in ("max_active_terrain_cells=-1", "max_active_terrain_cells=3",
-                        "max_active_terrain_cells=400000001", "max_active_terrain_cells=abc"):
+                        "max_active_terrain_cells=4294967295", "max_active_terrain_cells=abc"):
             with self.subTest(setting=setting):
                 target.write_text("[server]\n" + setting + "\n", encoding="utf-8")
                 self.assertIn("max_active_terrain_cells", self.run_cli(

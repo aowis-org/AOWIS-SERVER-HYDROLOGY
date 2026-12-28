@@ -88,7 +88,7 @@ int main(int argc, char **argv)
     // overlaps two jobs, does not admit a third, and can cancel a queued job.
     {
         ServiceConfig invalid = configuration;
-        invalid.maximum_cells = 0;
+        invalid.maximum_cells = 3;
         AnalysisService invalid_cells(invalid);
         QString error;
         assert(!invalid_cells.initialize(&error));

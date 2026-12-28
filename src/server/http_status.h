@@ -38,6 +38,8 @@ inline HttpStatus statusForError(const QString &error, HttpStatus fallback)
         error.contains(QLatin1String("not ready")) || starts("No active") ||
         starts("Inundation unavailable"))
         return HttpStatus::Conflict;
+    if (starts("Storm too large"))
+        return HttpStatus::Conflict;
     if (starts("Unknown"))
         return HttpStatus::NotFound;
     // Integrity failures of stored/derived files are server-side faults even

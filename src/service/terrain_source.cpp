@@ -1,3 +1,4 @@
+#include <aowis/hydrology/geometry.h>
 #include <aowis/hydrology/terrain_source.h>
 #include "native_cell_elevations.h"
 
@@ -40,6 +41,28 @@ double elapsedMs(const Clock::time_point &start)
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+// The source samples to fetch and, for a coarser analysis, the grid they are
+// averaged into. Without coarsening both have the same geometry.
+struct FetchPlan
+{
+    ElevationGrid source; // geometry only
+    std::uint32_t coarsening = 1;
+    std::uint32_t patch_size = 0; // a multiple of coarsening
+};
+
+FetchPlan fetchPlan(const ElevationGrid &grid, int patch_size, std::uint32_t coarsening)
+{
+    FetchPlan plan;
+    plan.source.geometry = grid.geometry;
+    plan.source.geometry.pixel_width /= coarsening;
+    plan.source.geometry.pixel_height /= coarsening;
+    plan.source.columns = grid.columns * coarsening;
+    plan.source.rows = grid.rows * coarsening;
+    plan.coarsening = coarsening;
+    plan.patch_size = std::max(1U, std::uint32_t(patch_size) / coarsening) * coarsening;
+    return plan;
+}
+
 struct TerrainPatch
 {
     std::uint32_t row = 0;
@@ -48,12 +71,12 @@ struct TerrainPatch
     int columns = 0;
 };
 
-TerrainPatch patchAt(const ElevationGrid &geometry, const int patch_size,
+TerrainPatch patchAt(const ElevationGrid &geometry, const std::uint32_t patch_size,
                      const std::uint32_t row, const std::uint32_t column)
 {
     return {row, column,
-            int(std::min<std::uint32_t>(std::uint32_t(patch_size), geometry.rows - row)),
-            int(std::min<std::uint32_t>(std::uint32_t(patch_size), geometry.columns - column))};
+            int(std::min(patch_size, geometry.rows - row)),
+            int(std::min(patch_size, geometry.columns - column))};
 }
 
 void recordRequest(TerrainFetchMetrics *metrics, const double duration_ms,
@@ -142,6 +165,12 @@ NativeReply parseNativeReply(const QByteArray &bytes, const QString &dataset)
     return {window, offset};
 }
 
+bool otherSpacing(const NativeWindow &g, const ElevationGrid &grid)
+{
+    const auto differs = [](double a, double b) { return std::abs(a - b) > b * 1e-6; };
+    return differs(g.dx, grid.geometry.pixel_width) || differs(g.dy, grid.geometry.pixel_height);
+}
+
 bool matchingNativePatch(const NativeWindow &g, const ElevationGrid &grid,
                          const TerrainPatch &patch)
 {
@@ -208,24 +237,55 @@ NativeWindow localNativeGeometry(const Aowis::Map::TerrainAnalysisGridResult &re
 }
 #endif
 
-void copyRemotePatch(ElevationGrid &grid, const TerrainPatch &patch, const QByteArray &bytes,
-                     qsizetype payload_offset = 0)
+// sample(row, column) returns an elevation of the patch.
+template <typename Sample>
+void storePatch(ElevationGrid &grid, const TerrainPatch &patch, std::uint32_t coarsening,
+                const Sample &sample)
 {
-    for (int local_row = 0; local_row < patch.rows; ++local_row)
+    const int step = int(coarsening);
+    for (int row = 0; row < patch.rows; row += step)
     {
-        const std::size_t target = std::size_t(patch.row + std::uint32_t(local_row)) *
-            grid.columns + patch.column;
-        for (int local_col = 0; local_col < patch.columns; ++local_col)
+        float *target = grid.elevations_m.data() +
+            std::size_t((patch.row + std::uint32_t(row)) / coarsening) * grid.columns +
+            patch.column / coarsening;
+        if (step == 1)
         {
-            const qsizetype offset =
-                payload_offset + (qsizetype(local_row) * patch.columns + local_col) * 4;
-            const quint32 bits = qFromLittleEndian<quint32>(bytes.constData() + offset);
-            float elevation = 0.0f;
-            static_assert(sizeof(bits) == sizeof(elevation));
-            std::memcpy(&elevation, &bits, sizeof(bits));
-            grid.elevations_m[target + std::size_t(local_col)] = elevation;
+            for (int column = 0; column < patch.columns; ++column)
+                target[column] = sample(row, column);
+            continue;
+        }
+        for (int column = 0; column < patch.columns; column += step)
+        {
+            // Missing samples do not count; without any the cell is missing.
+            double sum = 0.0;
+            int count = 0;
+            for (int y = row; y < row + step; ++y)
+                for (int x = column; x < column + step; ++x)
+                {
+                    const float elevation = sample(y, x);
+                    if (!std::isfinite(elevation)) continue;
+                    sum += elevation;
+                    ++count;
+                }
+            target[column / step] = count > 0 ? float(sum / count)
+                                              : std::numeric_limits<float>::quiet_NaN();
         }
     }
+}
+
+void storeRemotePatch(ElevationGrid &grid, const TerrainPatch &patch, std::uint32_t coarsening,
+                      const QByteArray &bytes, qsizetype payload_offset)
+{
+    const char *payload = bytes.constData() + payload_offset;
+    storePatch(grid, patch, coarsening, [payload, &patch](int row, int column)
+    {
+        const quint32 bits = qFromLittleEndian<quint32>(
+            payload + (qsizetype(row) * patch.columns + column) * 4);
+        float elevation = 0.0f;
+        static_assert(sizeof(bits) == sizeof(elevation));
+        std::memcpy(&elevation, &bits, sizeof(bits));
+        return elevation;
+    });
 }
 
 QNetworkRequest makeRemoteRequest(const SourceConfig &source, const QString &dataset,
@@ -261,9 +321,28 @@ QNetworkRequest makeRemoteRequest(const SourceConfig &source, const QString &dat
     return request;
 }
 
+// A patch together with how it was asked for so far.
+struct PatchRequest
+{
+    TerrainPatch patch;
+    bool native = false;
+    int attempts = 0;
+};
+
+constexpr int MaximumPatchAttempts = 4;
+
+// Nothing wrong with the request itself: worth asking again.
+bool passingFailure(int status, QNetworkReply::NetworkError error)
+{
+    if (status != 0) return status == 429 || status == 502 || status == 503 || status == 504;
+    return error == QNetworkReply::RemoteHostClosedError ||
+        error == QNetworkReply::TemporaryNetworkFailureError;
+}
+
 void readRemoteTerrain(const SourceConfig &source, ElevationGrid &grid,
                        const QString &dataset, const std::atomic<bool> &cancel_requested,
-                       TerrainFetchMetrics *metrics, bool native)
+                       TerrainFetchMetrics *metrics, bool native, std::uint32_t coarsening,
+                       std::atomic<double> *finished_fraction)
 {
     // All replies, the event loop, and the network manager remain in the same
     // Hydrology worker thread. No Qt object is shared between jobs.
@@ -271,36 +350,113 @@ void readRemoteTerrain(const SourceConfig &source, ElevationGrid &grid,
     QEventLoop wait;
     QTimer cancellation_timer;
     cancellation_timer.setInterval(20);
+    const FetchPlan plan = fetchPlan(grid, source.patch_size, coarsening);
+    const std::uint32_t patch_rows = (plan.source.rows - 1) / plan.patch_size + 1;
+    const std::uint32_t patch_columns = (plan.source.columns - 1) / plan.patch_size + 1;
+    const std::uint64_t patch_count = std::uint64_t(patch_rows) * patch_columns;
+    std::uint64_t next_patch = 0;
+    std::uint64_t finished = 0;
+    // Rows of patches known to have another sample spacing.
+    std::vector<bool> other_spacing(patch_rows, false);
+    std::vector<PatchRequest> repeats;
+    int waiting_repeats = 0;
     QString failure;
     std::vector<QNetworkReply *> active;
     active.reserve(std::size_t(source.max_concurrent_requests));
-    std::uint32_t next_row = 0;
-    std::uint32_t next_column = 0;
     std::uint64_t issued = 0;
     Clock::time_point first_issued{};
     Clock::time_point last_finished{};
 
-    const auto hasMore = [&]() { return next_row < grid.rows; };
-    const auto nextPatch = [&]()
+    const auto nextRequest = [&]()
     {
-        const TerrainPatch patch = patchAt(grid, source.patch_size, next_row, next_column);
-        next_column += std::uint32_t(source.patch_size);
-        if (next_column >= grid.columns)
+        if (!repeats.empty())
         {
-            next_column = 0;
-            next_row += std::uint32_t(source.patch_size);
+            const PatchRequest repeat = repeats.back();
+            repeats.pop_back();
+            return repeat;
         }
-        return patch;
+        const std::uint32_t row = std::uint32_t(next_patch / patch_columns);
+        const std::uint32_t column = std::uint32_t(next_patch % patch_columns);
+        ++next_patch;
+        return PatchRequest{patchAt(plan.source, plan.patch_size, row * plan.patch_size,
+                                    column * plan.patch_size),
+                            native && !other_spacing[row]};
     };
     std::function<void()> dispatch;
+    // Stores a patch, schedules another request for it, or throws.
+    const auto useReply = [&](QNetworkReply *reply, PatchRequest request,
+                              double request_ms, std::uint64_t issue_number)
+    {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString mime = reply->header(QNetworkRequest::ContentTypeHeader).toString();
+        const QByteArray bytes = reply->readAll();
+        const auto sampleCentres = [&]()
+        {
+            other_spacing[request.patch.row / plan.patch_size] = true;
+            request.native = false;
+            request.attempts = 0;
+            repeats.push_back(request);
+        };
+        if (reply->error() != QNetworkReply::NoError || status != 200)
+        {
+            if (passingFailure(status, reply->error()) && request.attempts < MaximumPatchAttempts)
+            {
+                if (metrics != nullptr) ++metrics->retried_requests;
+                ++waiting_repeats;
+                QTimer::singleShot(500 << request.attempts, &wait, [&, request]()
+                {
+                    --waiting_repeats;
+                    repeats.push_back(request);
+                    dispatch();
+                });
+                return;
+            }
+            // Map has no single native lattice for a patch across a change of spacing.
+            if (request.native && (status == 400 || status == 404 || status == 409 || status == 422))
+                return sampleCentres();
+            throw std::runtime_error(QStringLiteral("Map terrain grid request failed (HTTP %1): %2 %3")
+                .arg(status).arg(reply->errorString())
+                .arg(QString::fromUtf8(bytes.left(400))).toStdString());
+        }
+        if (!mime.startsWith(request.native ? QStringLiteral("application/vnd.aowis.native-dem-v1")
+                                            : QStringLiteral("application/vnd.aowis.dem-f32le")))
+            throw std::runtime_error("Map returned an unexpected DEM response content type");
+        qsizetype offset = 0;
+        if (request.native)
+        {
+            const NativeReply result = parseNativeReply(bytes, dataset);
+            if (!matchingNativePatch(result.window, plan.source, request.patch))
+            {
+                if (!otherSpacing(result.window, plan.source))
+                    throw std::runtime_error("Map native DEM patch does not match the analysis grid (different alignment)");
+                return sampleCentres();
+            }
+            offset = result.payload_offset;
+        }
+        else if (bytes.size() != qsizetype(request.patch.columns) * request.patch.rows * 4)
+            throw std::runtime_error("Map returned a truncated or oversized DEM patch");
+        recordRequest(metrics, request_ms, std::uint64_t(bytes.size()),
+                      QStringLiteral("map_http"), issue_number);
+        if (metrics != nullptr && native && !request.native) ++metrics->resampled_patches;
+        const Clock::time_point copy_started = Clock::now();
+        storeRemotePatch(grid, request.patch, coarsening, bytes, offset);
+        if (metrics != nullptr) metrics->raster_copy_ms += elapsedMs(copy_started);
+        ++finished;
+        if (finished_fraction != nullptr)
+            finished_fraction->store(double(finished) / double(patch_count));
+    };
     dispatch = [&]()
     {
-        while (failure.isEmpty() && !cancel_requested.load() && hasMore() &&
+        while (failure.isEmpty() && !cancel_requested.load() &&
+               (next_patch < patch_count || !repeats.empty()) &&
                active.size() < std::size_t(source.max_concurrent_requests))
         {
-            const TerrainPatch patch = nextPatch();
-            const QNetworkRequest request = makeRemoteRequest(source, dataset, patchBounds(grid, patch, native),
-                patch.columns, patch.rows, native);
+            PatchRequest patch_request = nextRequest();
+            ++patch_request.attempts;
+            const TerrainPatch &patch = patch_request.patch;
+            const QNetworkRequest request = makeRemoteRequest(source, dataset,
+                patchBounds(plan.source, patch, patch_request.native),
+                patch.columns, patch.rows, patch_request.native);
             const Clock::time_point started = Clock::now();
             QNetworkReply *reply = manager.get(request);
             // A hard deadline is required in addition to Qt's transfer
@@ -316,7 +472,7 @@ void readRemoteTerrain(const SourceConfig &source, ElevationGrid &grid,
             if (metrics != nullptr)
                 metrics->peak_in_flight = std::max(metrics->peak_in_flight,
                                                   int(active.size()));
-            const auto finish = [&, reply, hard_timeout, started, patch, issue_number]()
+            const auto finish = [&, reply, hard_timeout, started, patch_request, issue_number]()
             {
                 if (std::find(active.begin(), active.end(), reply) == active.end())
                     return;
@@ -326,52 +482,14 @@ void readRemoteTerrain(const SourceConfig &source, ElevationGrid &grid,
                 active.erase(std::remove(active.begin(), active.end(), reply), active.end());
                 if (failure.isEmpty() && !cancel_requested.load())
                 {
-                    const int status = reply->attribute(
-                        QNetworkRequest::HttpStatusCodeAttribute).toInt();
-                    const QString mime = reply->header(
-                        QNetworkRequest::ContentTypeHeader).toString();
-                    const QNetworkReply::NetworkError error = reply->error();
-                    const QString error_message = reply->errorString();
-                    const QByteArray bytes = reply->readAll();
-                    if (error != QNetworkReply::NoError || status != 200)
-                        failure = QStringLiteral("Map terrain grid request failed (HTTP %1): %2 %3")
-                            .arg(status).arg(error_message)
-                            .arg(QString::fromUtf8(bytes.left(400)));
-                    else if (!mime.startsWith(native ? QStringLiteral("application/vnd.aowis.native-dem-v1")
-                                                      : QStringLiteral("application/vnd.aowis.dem-f32le")))
-                        failure = QStringLiteral("Map returned an unexpected DEM response content type");
-                    else
-                    {
-                        try
-                        {
-                            qsizetype offset = 0;
-                            if (native)
-                            {
-                                const NativeReply result = parseNativeReply(bytes, dataset);
-                                if (!matchingNativePatch(result.window, grid, patch))
-                                    throw std::runtime_error("Map native DEM patch does not match the analysis grid (different spacing or alignment)");
-                                offset = result.payload_offset;
-                            }
-                            else if (bytes.size() != qsizetype(patch.columns) * patch.rows * 4)
-                                throw std::runtime_error("Map returned a truncated or oversized DEM patch");
-                            recordRequest(metrics, request_ms, std::uint64_t(bytes.size()),
-                                          QStringLiteral("map_http"), issue_number);
-                            const Clock::time_point copy_started = Clock::now();
-                            copyRemotePatch(grid, patch, bytes, offset);
-                            if (metrics != nullptr)
-                                metrics->raster_copy_ms += elapsedMs(copy_started);
-                        }
-                        catch (const std::exception &error)
-                        {
-                            failure = QString::fromUtf8(error.what());
-                        }
-                    }
+                    try { useReply(reply, patch_request, request_ms, issue_number); }
+                    catch (const std::exception &error) { failure = QString::fromUtf8(error.what()); }
                 }
                 reply->deleteLater();
                 if (failure.isEmpty() && !cancel_requested.load())
                 {
                     dispatch();
-                    if (active.empty() && !hasMore())
+                    if (finished == patch_count)
                         wait.quit();
                 }
                 else
@@ -393,7 +511,7 @@ void readRemoteTerrain(const SourceConfig &source, ElevationGrid &grid,
     if (cancel_requested.load())
         throw std::runtime_error("Job canceled");
     dispatch();
-    if (!active.empty() && failure.isEmpty() && !cancel_requested.load())
+    if ((!active.empty() || waiting_repeats > 0) && failure.isEmpty() && !cancel_requested.load())
     {
         cancellation_timer.start();
         wait.exec();
@@ -417,14 +535,35 @@ void readRemoteTerrain(const SourceConfig &source, ElevationGrid &grid,
         metrics->map_request_wall_ms = std::chrono::duration<double, std::milli>(
             last_finished - first_issued).count();
 }
+
+// Where to look for the source lattice: at the centre, or, if GLO-30 has a
+// wider longitude spacing there, at the edge with the finest samples.
+double probeLatitude(const TerrainBounds &bounds, const QString &dataset)
+{
+    const double centre = (bounds.south + bounds.north) * 0.5;
+    if (dataset != QStringLiteral("copernicus-glo30")) return centre;
+    const double finest = bounds.south <= 0.0 && bounds.north >= 0.0 ? 0.0
+        : std::abs(bounds.south) < std::abs(bounds.north) ? bounds.south : bounds.north;
+    return glo30LongitudeStep(finest) < glo30LongitudeStep(centre) ? finest : centre;
+}
+}
+
+double glo30LongitudeStep(double latitude)
+{
+    const double distance = std::abs(latitude);
+    const double seconds = distance < 50.0 ? 1.0 : distance < 60.0 ? 1.5 : distance < 70.0 ? 2.0
+        : distance < 80.0 ? 3.0 : distance < 85.0 ? 5.0 : 10.0;
+    return seconds / 3600.0;
 }
 
 ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     const TerrainBounds &bounds, const QString &dataset, std::uint64_t maximum_cells,
-    const std::atomic<bool> &cancel_requested)
+    const std::atomic<bool> &cancel_requested, std::uint32_t coarsening)
 {
     if (cancel_requested.load())
         throw std::runtime_error("Job canceled");
+    if (coarsening < 1 || coarsening > MaximumCoarsening)
+        throw std::invalid_argument("Invalid native DEM coarsening");
     if (!std::isfinite(bounds.west) || !std::isfinite(bounds.east) ||
         !std::isfinite(bounds.south) || !std::isfinite(bounds.north) ||
         bounds.west < -180.0 || bounds.east > 180.0 || bounds.west >= bounds.east ||
@@ -433,9 +572,9 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
     // A small request near the centre is sufficient to discover the source
     // spacing and phase. Every subsequent patch validates that same lattice.
     const double lon = (bounds.west + bounds.east) * 0.5;
-    const double lat = (bounds.south + bounds.north) * 0.5;
     const double hx = std::min(1e-6, (bounds.east - bounds.west) * 0.25);
     const double hy = std::min(1e-6, (bounds.north - bounds.south) * 0.25);
+    const double lat = std::clamp(probeLatitude(bounds, dataset), bounds.south + hy, bounds.north - hy);
     const TerrainBounds probe{lon - hx, lat - hy, lon + hx, lat + hy};
     NativeWindow native;
 #ifdef AOWIS_HYDROLOGY_LOCAL_MAP
@@ -481,18 +620,25 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
                                           (bounds.east-native.first_lon)/native.dx);
     const auto y=Detail::nativeSampleRange((native.first_lat-bounds.north)/native.dy,
                                           (native.first_lat-bounds.south)/native.dy);
-    const double cols=x.count(), rows=y.count();
-    if (!(cols >= 2 && cols <= 100000 && rows >= 2 && rows <= 100000) ||
+    const double step = coarsening;
+    const double cols = std::ceil(x.count() / step), rows = std::ceil(y.count() / step);
+    if (!(cols >= 2 && rows >= 2))
+        throw std::runtime_error("Native analysis is too small");
+    if (cols * step > double(MaximumGridSide) || rows * step > double(MaximumGridSide) ||
         cols * rows > double(maximum_cells))
-        throw std::runtime_error("Native analysis exceeds configured cell limit or is too small");
+        throw std::runtime_error(QStringLiteral("Native analysis of %1 cells exceeds the cell limit of %2")
+            .arg(cols * rows, 0, 'f', 0).arg(qulonglong(maximum_cells)).toStdString());
     ElevationGrid grid;
     grid.columns = std::uint32_t(cols);
     grid.rows = std::uint32_t(rows);
     grid.geometry.horizontal_crs = HorizontalCrs::Wgs84Geographic;
     grid.geometry.vertical_datum = native.datum;
-    grid.geometry.pixel_width = native.dx;
-    grid.geometry.pixel_height = native.dy;
-    grid.geometry.origin_x = native.first_lon + (x.first-0.5) * native.dx;
+    grid.geometry.pixel_width = native.dx * step;
+    grid.geometry.pixel_height = native.dy * step;
+    // Whole cells can reach beyond the bounds; stay east of the antimeridian.
+    const double excess = std::max(0.0,
+        std::ceil((native.first_lon + (x.first + cols * step - 1.0) * native.dx - 180.0) / native.dx - 1e-8));
+    grid.geometry.origin_x = native.first_lon + (x.first - excess - 0.5) * native.dx;
     grid.geometry.origin_y = native.first_lat - (y.first-0.5) * native.dy;
     validateRasterGeometry(grid.geometry, grid.columns, grid.rows);
     return grid;
@@ -500,7 +646,8 @@ ElevationGrid resolveNativeTerrainGeometry(const SourceConfig &source,
 
 ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geometry,
                           const QString &dataset, const std::atomic<bool> &cancel_requested,
-                          TerrainFetchMetrics *metrics, bool native_aligned)
+                          TerrainFetchMetrics *metrics, bool native_aligned,
+                          std::uint32_t coarsening, std::atomic<double> *finished_fraction)
 {
     if (metrics != nullptr)
         *metrics = TerrainFetchMetrics{};
@@ -511,8 +658,11 @@ ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geome
     if (source.max_concurrent_requests < 1 || source.max_concurrent_requests > 4)
         throw std::invalid_argument("Map maximum concurrent requests must be in range 1..4");
     const std::uint64_t cells = std::uint64_t(geometry.columns) * geometry.rows;
-    if (cells == 0 || cells > std::uint64_t(std::numeric_limits<int>::max()))
+    if (cells == 0 || cells > MaximumGridCells)
         throw std::invalid_argument("DEM grid too large for this job");
+    if (coarsening < 1 || coarsening > MaximumCoarsening || (coarsening > 1 && !native_aligned) ||
+        std::uint64_t(coarsening) * std::max(geometry.columns, geometry.rows) > MaximumGridSide)
+        throw std::invalid_argument("Invalid native DEM coarsening");
     ElevationGrid grid = geometry;
     grid.elevations_m.assign(std::size_t(cells), std::numeric_limits<float>::quiet_NaN());
 
@@ -521,26 +671,32 @@ ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geome
     {
         // The borrowed Map instance may have its own thread-affinity and
         // synchronization constraints. Keep its existing sequential contract.
+        const FetchPlan plan = fetchPlan(geometry, source.patch_size, coarsening);
         std::uint64_t issued = 0;
-        for (std::uint32_t row = 0; row < geometry.rows;
-             row += std::uint32_t(source.patch_size))
-            for (std::uint32_t column = 0; column < geometry.columns;
-                 column += std::uint32_t(source.patch_size))
+        for (std::uint32_t row = 0; row < plan.source.rows; row += plan.patch_size)
+        {
+            bool native_row = native_aligned;
+            for (std::uint32_t column = 0; column < plan.source.columns; column += plan.patch_size)
             {
                 if (cancel_requested.load())
                     throw std::runtime_error("Job canceled");
-                const TerrainPatch patch = patchAt(geometry, source.patch_size, row, column);
-                const TerrainBounds bounds = patchBounds(geometry, patch, native_aligned);
+                const TerrainPatch patch = patchAt(plan.source, plan.patch_size, row, column);
                 const Clock::time_point request_started = Clock::now();
                 Aowis::Map::TerrainAnalysisGridResult result;
-                if (native_aligned)
+                if (native_row)
                 {
-                    result = localNativeWindow(source, bounds, dataset);
-                    if (!matchingNativePatch(localNativeGeometry(result), geometry, patch))
-                        throw std::runtime_error("Map native DEM patch does not match the analysis grid");
+                    result = localNativeWindow(source, patchBounds(plan.source, patch, true), dataset);
+                    const NativeWindow window = localNativeGeometry(result);
+                    if (!matchingNativePatch(window, plan.source, patch))
+                    {
+                        if (!otherSpacing(window, plan.source))
+                            throw std::runtime_error("Map native DEM patch does not match the analysis grid");
+                        native_row = false;
+                    }
                 }
-                else
+                if (!native_row)
                 {
+                    const TerrainBounds bounds = patchBounds(plan.source, patch, false);
                     Aowis::Map::TerrainAnalysisGridRequest request;
                     request.dataset = dataset;
                     request.bounds = {bounds.west, bounds.south, bounds.east, bounds.north};
@@ -556,25 +712,26 @@ ElevationGrid readTerrain(const SourceConfig &source, const ElevationGrid &geome
                     std::uint64_t(patch.columns) * std::uint64_t(patch.rows) * sizeof(float),
                     QStringLiteral("map_in_process"), issued++);
                 const Clock::time_point copy_started = Clock::now();
-                for (int local_row = 0; local_row < patch.rows; ++local_row)
+                storePatch(grid, patch, coarsening, [&result, &patch](int y, int x)
                 {
-                    const std::size_t start = std::size_t(row + std::uint32_t(local_row)) *
-                        geometry.columns + column;
-                    for (int local_col = 0; local_col < patch.columns; ++local_col)
-                        grid.elevations_m[start + std::size_t(local_col)] =
-                            result.elevations_m[local_row * patch.columns + local_col];
-                }
+                    return result.elevations_m[y * patch.columns + x];
+                });
                 if (metrics != nullptr)
                 {
+                    if (native_aligned && !native_row) ++metrics->resampled_patches;
                     metrics->raster_copy_ms += elapsedMs(copy_started);
                     metrics->map_request_wall_ms += request_ms;
                     metrics->peak_in_flight = 1;
                 }
             }
+            if (finished_fraction != nullptr)
+                finished_fraction->store(double(row) / plan.source.rows);
+        }
         return grid;
     }
 #endif
-    readRemoteTerrain(source, grid, dataset, cancel_requested, metrics, native_aligned);
+    readRemoteTerrain(source, grid, dataset, cancel_requested, metrics, native_aligned,
+                      coarsening, finished_fraction);
     return grid;
 }
 

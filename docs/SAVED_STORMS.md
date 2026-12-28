@@ -25,13 +25,15 @@ Storms are not versioned: there is one set of settings and one result.
 | `PATCH /v1/storms/{id}` | 200 | Change the given fields, e.g. rename |
 | `DELETE /v1/storms/{id}` | 200 | Delete the storm and its files: `{"id": "...", "deleted": true}` |
 | `POST /v1/storms/{id}/duplicate` | 201 | Copy the storm; optional body with changed fields |
+| `GET /v1/storms/{id}/estimate` | 200 | Time, memory and disk space for calculating the current settings |
 | `POST /v1/storms/{id}/calculation` | 202 | Calculate the current settings |
 | `DELETE /v1/storms/{id}/calculation` | 200 | Cancel the calculation |
 
-All of them except the list and DELETE of a storm answer with the storm object
+All of them except the list, the estimate and DELETE of a storm answer with the storm object
 below. Errors are `{"error": "..."}` with 400 (rejected input), 404 (unknown
-storm), 409 (nothing to cancel) or 500 (cannot write). `GET /status` reports
-`"saved_storms": true`; older servers lack the field.
+storm), 409 (nothing to cancel, or the storm is too large) or 500 (cannot write).
+`GET /status` reports `"saved_storms": true` and `"storm_estimates": true`; older
+servers lack these fields.
 
 ## Fields a client sets
 
@@ -60,6 +62,7 @@ storm), 409 (nothing to cancel) or 500 (cannot write). `GET /status` reports
 | `effective_runoff_fraction` | required | 0 to 1 |
 | `grid_mode` | default `"native"` | `"native"` or `"requested"`, as for terrain jobs |
 | `resolution_m` | default 30 | 30 to 5000; only with `"requested"` |
+| `grid_coarsening` | default 1 | 1 to 64; only with `"native"`. Calculates on the means of n × n native cells: 3 is about 90 m. Omitted from storms where it is 1 |
 
 PATCH and duplicate accept any subset. Unknown or read-only fields are rejected.
 
@@ -116,11 +119,18 @@ to outline the simulated area. List entries omit `geometry` and
 to show: a previous result stays viewable during a recalculation and after a
 failure. Check `result.outdated` to see whether it fits the current settings.
 
-During a calculation, `calculation` is `{"stage": "...", "detail": "..."}` with
-the stages `queued`, `terrain`, `rainfall`, `redistribution` and `inundation`.
-`detail` is the state of the terrain job (`queued`, `fetching-terrain`,
-`analyzing`, `analyzing-basins`, `saving`) and empty in the other stages. There
-is no percentage.
+During a calculation, `calculation` is
+
+```json
+{"stage": "terrain", "detail": "analyzing", "progress": 0.35,
+ "elapsed_seconds": 21.0, "remaining_seconds": 39.5}
+```
+
+with the stages `queued`, `terrain`, `rainfall`, `redistribution` and
+`inundation`. `detail` is the state of the terrain job (`queued`,
+`fetching-terrain`, `analyzing`, `analyzing-basins`, `saving`) and empty in the
+other stages. `progress` goes from 0 to 1 over the whole calculation. The two times
+are missing while the storm is queued.
 
 ## Calculating
 
@@ -129,15 +139,51 @@ is no percentage.
 - Storms can be edited during a calculation, which uses the settings it was
   started with. Its result is then `outdated`. Calculating again replaces the
   running calculation.
-- Canceling takes effect at once: the storm returns to the state it had before.
+- Canceling answers at once and stops the work behind it within a fraction of a second: the storm returns to the state it had before.
   A canceled first attempt is `not_calculated` again.
 - One storm is calculated at a time; others wait in the `queued` stage.
 - If the server stops during a calculation, the storm is `failed` afterwards.
   Calculations are not restarted automatically.
 
-- The box around the rainfall area may hold at most 500,000 grid cells, about
-  450 km² at 30 m. This is only known once the terrain is there: a larger storm
-  fails with "Too many DEM cells within rainfall polygon bounding box".
+## Large areas
+
+There is no fixed limit on the area. What fits depends on the free memory and disk
+space of the server. `GET /v1/storms/{id}/estimate` tells before a calculation:
+
+```json
+{
+  "columns": 12962, "rows": 12961, "cells": 168000482, "cell_size_m": 30.9,
+  "seconds": 154.0, "terrain_seconds": 122.8, "measured": true, "terrain_ready": false,
+  "memory_bytes": 4435121396, "memory_available_bytes": 16353546240,
+  "disk_bytes": 9408026992, "disk_available_bytes": 61000000000,
+  "maximum_cells": 628000000, "feasible": true, "obstacle": "",
+  "suggested_grid_coarsening": null
+}
+```
+
+- `seconds` comes from built-in speeds until the server has finished its first
+  calculation (`measured: false`), afterwards from its own speed, which it keeps in
+  `<output_directory>/calculation-speed.json`. Downloading terrain that Map does not
+  have yet can take longer than expected.
+- `terrain_ready` means that the terrain analysis exists already and only the rain is
+  calculated.
+- `memory_available_bytes` and `disk_available_bytes` are `null` where the operating
+  system does not tell.
+- When `feasible` is false, `obstacle` is `cells` (`max_cells` in the configuration),
+  `memory` or `disk`, and `suggested_grid_coarsening` is the smallest value that fits,
+  or `null`. Starting the calculation then answers 409, before any terrain is fetched.
+- 400 means that the storm has no area.
+
+A calculation needs about 26 bytes of memory and 56 bytes of disk space per cell. At
+30 m, 16 GB of free memory are enough for some 500 million cells or 300,000 km² in
+Central Europe; a coarsening of 3 takes a ninth of the cells. Coarser cells average
+the terrain, so narrow valleys, dams and streets disappear.
+
+The native terrain has fewer columns per degree towards the poles, with steps at
+50°, 60°, 70° and 80°. An area that crosses one is brought to one spacing, so that it
+can be calculated in one piece. Tiles that the terrain model leaves out because they
+are open sea are taken as height 0 where the coast around them is at sea level;
+`sea_cells` in the terrain job counts them.
 
 ## Showing a result
 
@@ -152,6 +198,11 @@ GET /v1/jobs/{job_id}/rainfall-scenarios/{scenario_id}/inundation/status
 GET /v1/jobs/{job_id}/rainfall-scenarios/{scenario_id}/inundation/depth?...
 ```
 
+- `&stride=n` (1 to 64) reads a raster window in blocks of n × n cells, for overviews
+  of large results. The answer has `ceil(width / n)` columns and `ceil(height / n)`
+  rows. Upstream area, runoff and water depth are the maximum of the block; the other
+  rasters have the value of its middle cell. Downstream links stay cell numbers of the
+  full grid.
 - `depth_available: false` is a valid outcome of the model (unresolved partial
   merge). It must not be shown as zero depth.
 - After a restart the server first verifies saved terrain. Until
@@ -190,6 +241,6 @@ Two servers must not share one output directory.
 
 `AnalysisService` offers the same operations without HTTP, for Standalone:
 `createStorm`, `storms`, `storm`, `updateStorm`, `duplicateStorm`, `deleteStorm`,
-`calculateStorm` and `cancelStormCalculation`. They take and return the JSON
+`stormEstimate`, `calculateStorm` and `cancelStormCalculation`. They take and return the JSON
 described here. A service with a custom `terrain_reader` supports only
 `"grid_mode": "requested"`.

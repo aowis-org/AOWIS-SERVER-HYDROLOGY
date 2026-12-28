@@ -103,8 +103,10 @@ domain to its sample vertices. Because a Map native window is limited to
 512 samples per axis, the full grid is fetched using the existing patch
 scheduler and its configured concurrency. Every native patch must match
 the expected sample centres, dimensions, spacing and vertical datum before
-it is placed into the DEM. Source-grid spacing transitions or incompatible
-data fail the job, rather than silently resampling.
+it is placed into the DEM. Patches beyond a transition of the source-grid spacing are
+resampled to the lattice of the probe and counted in `resampled_patches`; other
+incompatible data fail the job. Patches that fail with 429, 502, 503, 504 or a dropped
+connection are tried up to four times.
 All original samples bracketing the requested bounds are included. Each
 sample is the centre of one solver control volume; no corner averaging
 is performed. In particular, shallow pits must survive terrain acquisition.
@@ -169,7 +171,7 @@ result formats.
   right after `initialize()`. Catchment spools are named after the owning PID;
   `initialize()` removes spools of processes that no longer exist.
 - Active terrain-worker cells are bounded independently by
-  `max_active_terrain_cells` (0 inherits `max_cells`, or explicit 4..400000000).
+  `max_active_terrain_cells` (0 inherits `max_cells`, or an explicit value from 4).
   The service checks individual job feasibility before creating a job folder
   and schedules admitted requests in FIFO order without exceeding the
   aggregate running-cell budget. This limit is not a peak-RSS guarantee:

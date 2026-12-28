@@ -79,7 +79,7 @@ a distribution of independent wall-time observations.
 
 `max_active_terrain_cells` limits **combined running terrain-grid cells**,
 independently of the analysis worker-count and queued-job cap. Set 0 to inherit
-`max_cells` (the default), or a fixed value of 4..400000000 cells. This is a
+`max_cells` (the default), or a fixed value from 4 cells. This is a
 concurrency guard **not an allocation estimator**; per-cell transient memory
 varies with terrain, basin topology, fill/breach mode, archive processing,
 platform and allocator. The separate rainfall (up to two workers), catchment

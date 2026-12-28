@@ -21,6 +21,27 @@ void checkCancellation(const std::atomic<bool> *cancel)
         throw std::runtime_error("Runoff redistribution cancelled");
 }
 
+constexpr std::uint32_t NoOwner = 0xFFFFFFFFU;
+
+// Neumaier summation: the rounding error does not grow with the number of
+// cells, which the mass balance check of a large grid depends on.
+class PreciseSum
+{
+public:
+    void add(double value)
+    {
+        const double next = this->sum + value;
+        this->lost += std::abs(this->sum) >= std::abs(value) ? (this->sum - next) + value
+                                                             : (value - next) + this->sum;
+        this->sum = next;
+    }
+    double value() const { return this->sum + this->lost; }
+
+private:
+    double sum = 0.0;
+    double lost = 0.0;
+};
+
 bool boundaryCell(const ElevationGrid &grid, std::uint64_t cell)
 {
     const std::uint64_t x = cell % grid.columns;
@@ -159,7 +180,7 @@ namespace
 {
 RunoffRedistribution redistributeWithAllocation(
     const ElevationGrid &original_dem, const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3, SiblingAllocationOrder order,
+    std::vector<double> moving, SiblingAllocationOrder order,
     bool weighted, const std::atomic<bool> *cancel_requested)
 {
     if (order != SiblingAllocationOrder::BasinIndexAscending &&
@@ -169,16 +190,17 @@ RunoffRedistribution redistributeWithAllocation(
     const std::uint64_t cells = std::uint64_t(original_dem.columns) * original_dem.rows;
     if (original_dem.columns < 2 || original_dem.rows < 2 ||
         cells != original_dem.elevations_m.size() ||
-        cells != runoff_volume_m3.size() ||
+        cells != moving.size() ||
         hierarchy.columns != original_dem.columns ||
-        hierarchy.rows != original_dem.rows || hierarchy.valid_cells != cells)
+        hierarchy.rows != original_dem.rows || hierarchy.valid_cells != cells ||
+        hierarchy.basins.size() >= NoOwner)
         throw std::invalid_argument("Runoff, elevation and depression grids do not match");
     for (std::uint64_t cell = 0; cell < cells; ++cell)
     {
         if ((cell & 4095U) == 0) checkCancellation(cancel_requested);
         if (!std::isfinite(original_dem.elevations_m[std::size_t(cell)]) ||
-            !std::isfinite(runoff_volume_m3[std::size_t(cell)]) ||
-            runoff_volume_m3[std::size_t(cell)] < 0.0)
+            !std::isfinite(moving[std::size_t(cell)]) ||
+            moving[std::size_t(cell)] < 0.0)
             throw std::invalid_argument("Invalid elevation coverage or runoff volume");
     }
     const std::size_t basin_count = hierarchy.basins.size();
@@ -217,16 +239,17 @@ RunoffRedistribution redistributeWithAllocation(
     // Identify the connected minimum plateau for every leaf. Flat routing
     // chooses a deterministic sink which need not equal the hierarchy's
     // minimum_cell, so match the entire equal-elevation plateau.
-    std::vector<std::int64_t> minimum_owner(std::size_t(cells), -1);
+    std::vector<std::uint32_t> minimum_owner(std::size_t(cells), NoOwner);
     std::queue<std::uint64_t> frontier;
     for (std::size_t i = 0; i < basin_count; ++i)
     {
+        if ((i & 4095U) == 0) checkCancellation(cancel_requested);
         const DepressionBasin &basin = hierarchy.basins[i];
         if (!basin.child_indices.empty()) continue;
         const std::uint64_t minimum = basin.minimum_cell;
-        if (minimum_owner[std::size_t(minimum)] >= 0)
+        if (minimum_owner[std::size_t(minimum)] != NoOwner)
             throw std::invalid_argument("Overlapping basin minimum plateaus");
-        minimum_owner[std::size_t(minimum)] = std::int64_t(i);
+        minimum_owner[std::size_t(minimum)] = std::uint32_t(i);
         frontier.push(minimum);
         while (!frontier.empty())
         {
@@ -241,69 +264,81 @@ RunoffRedistribution redistributeWithAllocation(
                 if (nx < 0 || ny < 0 || nx >= original_dem.columns || ny >= original_dem.rows)
                     continue;
                 const std::uint64_t next = std::uint64_t(ny) * original_dem.columns + std::uint64_t(nx);
-                if (minimum_owner[std::size_t(next)] >= 0 ||
+                if (minimum_owner[std::size_t(next)] != NoOwner ||
                     original_dem.elevations_m[std::size_t(next)] !=
                         original_dem.elevations_m[std::size_t(minimum)]) continue;
-                minimum_owner[std::size_t(next)] = std::int64_t(i);
+                minimum_owner[std::size_t(next)] = std::uint32_t(i);
                 frontier.push(next);
             }
         }
     }
 
     // Only the dry D8 links are needed; avoid analyze()'s priority flood and
-    // its additional per-cell rasters (about 44 bytes/cell of temporaries).
-    const std::vector<std::int64_t> dry_downstream =
-        dryD8Downstream(original_dem, true, cancel_requested);
+    // its additional per-cell rasters.
+    const std::vector<std::uint8_t> dry_directions =
+        dryD8Directions(original_dem, true, cancel_requested);
+    const auto downstream = [&](std::uint64_t cell)
+    {
+        return downstreamCell(original_dem.columns, cell, dry_directions[std::size_t(cell)]);
+    };
     std::vector<std::uint8_t> incoming(std::size_t(cells), 0);
-    std::vector<double> moving = runoff_volume_m3;
     RunoffRedistribution result;
     result.basins.resize(basin_count);
     for (std::size_t i = 0; i < basin_count; ++i)
         result.basins[i].basin_index = std::uint64_t(i);
+    PreciseSum generated;
     for (std::uint64_t cell = 0; cell < cells; ++cell)
     {
         if ((cell & 4095U) == 0) checkCancellation(cancel_requested);
-        result.generated_runoff_m3 += moving[std::size_t(cell)];
-        const std::int64_t next = dry_downstream[std::size_t(cell)];
-        if (next >= 0)
-        {
-            if (std::uint64_t(next) >= cells || ++incoming[std::size_t(next)] > 8)
-                throw std::runtime_error("Invalid dry D8 drainage graph");
-        }
+        generated.add(moving[std::size_t(cell)]);
+        const std::int64_t next = downstream(cell);
+        if (next >= 0) ++incoming[std::size_t(next)];
     }
-    std::queue<std::uint64_t> ready;
-    for (std::uint64_t cell = 0; cell < cells; ++cell)
-        if (incoming[std::size_t(cell)] == 0) ready.push(cell);
+    result.generated_runoff_m3 = generated.value();
+    // From every source follow the water until a confluence still waits for
+    // another tributary; each cell is visited once.
+    constexpr std::uint8_t routed = 255;
+    PreciseSum direct_outflow;
     std::uint64_t visited = 0;
-    while (!ready.empty())
+    for (std::uint64_t source = 0; source < cells; ++source)
     {
-        if ((++visited & 4095U) == 0) checkCancellation(cancel_requested);
-        const std::uint64_t cell = ready.front();
-        ready.pop();
-        const std::int64_t next = dry_downstream[std::size_t(cell)];
-        const double water = moving[std::size_t(cell)];
-        if (next >= 0)
+        if ((source & 4095U) == 0) checkCancellation(cancel_requested);
+        if (incoming[std::size_t(source)] != 0) continue;
+        std::uint64_t cell = source;
+        while (true)
         {
-            moving[std::size_t(next)] += water;
-            if (--incoming[std::size_t(next)] == 0)
-                ready.push(std::uint64_t(next));
-        }
-        else if (boundaryCell(original_dem, cell))
-            result.direct_boundary_outflow_m3 += water;
-        else
-        {
-            const std::int64_t owner = minimum_owner[std::size_t(cell)];
-            if (owner < 0)
-                throw std::runtime_error("Internal D8 sink is not a depression minimum");
-            result.basins[std::size_t(owner)].direct_inflow_m3 += water;
+            if ((++visited & 0xFFFFFU) == 0) checkCancellation(cancel_requested);
+            incoming[std::size_t(cell)] = routed;
+            const double water = moving[std::size_t(cell)];
+            const std::int64_t next = downstream(cell);
+            if (next >= 0)
+            {
+                moving[std::size_t(next)] += water;
+                if (--incoming[std::size_t(next)] != 0) break;
+                cell = std::uint64_t(next);
+                continue;
+            }
+            if (boundaryCell(original_dem, cell))
+                direct_outflow.add(water);
+            else
+            {
+                const std::uint32_t owner = minimum_owner[std::size_t(cell)];
+                if (owner == NoOwner)
+                    throw std::runtime_error("Internal D8 sink is not a depression minimum");
+                result.basins[std::size_t(owner)].direct_inflow_m3 += water;
+            }
+            break;
         }
     }
+    result.direct_boundary_outflow_m3 = direct_outflow.value();
     if (visited != cells)
         throw std::runtime_error("Dry D8 flow graph contains a cycle");
 
     // Basin indices are topological (children precede parents). A child
     // retains its capacity and passes excess to the next merge node, which
     // may fill sibling deficits before rising above the saddle itself.
+    PreciseSum storage;
+    PreciseSum basin_outflow;
     for (std::size_t i = 0; i < basin_count; ++i)
     {
         if ((i & 4095U) == 0) checkCancellation(cancel_requested);
@@ -321,10 +356,12 @@ RunoffRedistribution redistributeWithAllocation(
         state.overflow_m3 = std::max(0.0, available - added);
         if (basin.parent_index < 0)
         {
-            result.basin_storage_m3 += state.stored_in_subtree_m3;
-            result.basin_boundary_outflow_m3 += state.overflow_m3;
+            storage.add(state.stored_in_subtree_m3);
+            basin_outflow.add(state.overflow_m3);
         }
     }
+    result.basin_storage_m3 = storage.value();
+    result.basin_boundary_outflow_m3 = basin_outflow.value();
     result.total_boundary_outflow_m3 = result.direct_boundary_outflow_m3 +
         result.basin_boundary_outflow_m3;
     result.mass_balance_error_m3 = result.generated_runoff_m3 -
@@ -367,6 +404,14 @@ RunoffRedistribution redistributeRunoff(
 {
     return redistributeRunoffWithSiblingOrder(original_dem, hierarchy, runoff_volume_m3,
         SiblingAllocationOrder::BasinIndexAscending, cancel_requested);
+}
+
+RunoffRedistribution redistributeRunoff(
+    const ElevationGrid &original_dem, const DepressionHierarchy &hierarchy,
+    std::vector<double> &&runoff_volume_m3, const std::atomic<bool> *cancel_requested)
+{
+    return redistributeWithAllocation(original_dem, hierarchy, std::move(runoff_volume_m3),
+        SiblingAllocationOrder::BasinIndexAscending, false, cancel_requested);
 }
 
 SiblingAllocationSensitivity assessSiblingAllocationSensitivity(

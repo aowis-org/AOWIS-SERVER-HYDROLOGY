@@ -185,15 +185,17 @@ void Server::setupRoutes()
             {QStringLiteral("service"), QStringLiteral("aowis-server-hydrology")},
             {QStringLiteral("status"), QStringLiteral("ok")},
             {QStringLiteral("max_concurrent_analyses"), this->config.max_concurrent_analyses},
-            {QStringLiteral("max_cells"), double(this->config.maximum_cells)},
+            {QStringLiteral("max_cells"), double(this->service.maximumTerrainCells())},
+            {QStringLiteral("max_cells_automatic"), this->config.maximum_cells == 0},
             {QStringLiteral("max_coupled_dem_cells"), double(this->config.maximum_coupled_dem_cells)},
             {QStringLiteral("max_outstanding_analyses"), this->config.max_outstanding_analyses},
             {QStringLiteral("max_active_terrain_cells"), double(this->config.max_active_terrain_cells == 0
-                ? this->config.maximum_cells : this->config.max_active_terrain_cells)},
+                ? this->service.maximumTerrainCells() : this->config.max_active_terrain_cells)},
             {QStringLiteral("http_workers"), this->config.http_workers},
             {QStringLiteral("http_max_queued_requests"), this->config.http_max_queued_requests},
             {QStringLiteral("max_concurrent_heavy_queries"), this->config.max_concurrent_heavy_queries},
             {QStringLiteral("saved_storms"), true},
+            {QStringLiteral("storm_estimates"), true},
             {QStringLiteral("authentication_required"), !this->config.api_key.isEmpty()},
             {QStringLiteral("terrain_jobs"), this->service.terrainJobCapacity()},
             {QStringLiteral("map_requests_per_analysis"), this->config.source.max_concurrent_requests}});
@@ -224,6 +226,14 @@ void Server::setupRoutes()
         }
         if (analysis.native_aligned && json.contains(QStringLiteral("resolution_m")))
             return errorResponse(QStringLiteral("Native grid mode does not accept resolution_m"), Status::BadRequest);
+        if (json.contains(QStringLiteral("grid_coarsening")))
+        {
+            const QJsonValue value = json.value(QStringLiteral("grid_coarsening"));
+            if (!analysis.native_aligned || !value.isDouble() || value.toInt(-1) < 1 ||
+                value.toDouble() != value.toInt() || value.toInt() > int(MaximumCoarsening))
+                return errorResponse(QStringLiteral("Invalid grid_coarsening"), Status::BadRequest);
+            analysis.native_coarsening = std::uint32_t(value.toInt());
+        }
         if (json.contains(QStringLiteral("resolution_m")) &&
             !readDouble(json, QStringLiteral("resolution_m"), &analysis.resolution_m))
             return errorResponse(QStringLiteral("Invalid resolution_m"), Status::BadRequest);
@@ -351,6 +361,14 @@ void Server::setupRoutes()
         return storm_response(storm, error, Status::Created);
     });
 
+    this->http.route("/v1/storms/<arg>/estimate", HttpRequest::Method::Get,
+                     [this, storm_response](const QString &id)
+    {
+        QString error;
+        const QJsonObject estimate = this->service.stormEstimate(id, &error);
+        return storm_response(estimate, error);
+    });
+
     this->http.route("/v1/storms/<arg>/calculation", HttpRequest::Method::Post,
                      [this, storm_response](const QString &id)
     {
@@ -459,14 +477,16 @@ void Server::setupRoutes()
         if (mime.isEmpty())
             return errorResponse(QStringLiteral("Unknown raster layer"), Status::BadRequest);
         const QUrlQuery query(request.url());
-        int x = 0, y = 0, width = 0, height = 0;
+        int x = 0, y = 0, width = 0, height = 0, stride = 1;
         if (!readInt(query, QStringLiteral("x"), &x) ||
             !readInt(query, QStringLiteral("y"), &y) ||
             !readInt(query, QStringLiteral("width"), &width) ||
-            !readInt(query, QStringLiteral("height"), &height))
+            !readInt(query, QStringLiteral("height"), &height) ||
+            (query.hasQueryItem(QStringLiteral("stride")) &&
+             !readInt(query, QStringLiteral("stride"), &stride)))
             return errorResponse(QStringLiteral("Invalid raster window"), Status::BadRequest);
         QString error;
-        const QByteArray data = this->service.rasterWindow(id, layer, x, y, width, height, &error);
+        const QByteArray data = this->service.rasterWindow(id, layer, x, y, width, height, &error, stride);
         if (!error.isEmpty())
             return errorResponse(error, statusForError(error, Status::InternalServerError));
         return HttpResponse(mime, data);
@@ -670,15 +690,17 @@ void Server::setupRoutes()
         if (this->service.job(id).isEmpty())
             return errorResponse(QStringLiteral("Unknown job"), Status::NotFound);
         const QUrlQuery query(request.url());
-        int x = 0, y = 0, width = 0, height = 0;
+        int x = 0, y = 0, width = 0, height = 0, stride = 1;
         if (!readInt(query, QStringLiteral("x"), &x) ||
             !readInt(query, QStringLiteral("y"), &y) ||
             !readInt(query, QStringLiteral("width"), &width) ||
-            !readInt(query, QStringLiteral("height"), &height))
+            !readInt(query, QStringLiteral("height"), &height) ||
+            (query.hasQueryItem(QStringLiteral("stride")) &&
+             !readInt(query, QStringLiteral("stride"), &stride)))
             return errorResponse(QStringLiteral("Invalid rainfall raster window"), Status::BadRequest);
         QString error;
         const QByteArray output = this->service.rainfallRunoffWindow(
-            id, scenario_id, x, y, width, height, &error);
+            id, scenario_id, x, y, width, height, &error, stride);
         if (!error.isEmpty())
             return errorResponse(error, statusForError(error, Status::InternalServerError));
         return HttpResponse(QByteArrayLiteral("application/vnd.aowis.raster-f64le"), output);
@@ -792,15 +814,17 @@ void Server::setupRoutes()
                             const HttpRequest &request)
     {
         const QUrlQuery query(request.url());
-        int x = 0, y = 0, width = 0, height = 0;
+        int x = 0, y = 0, width = 0, height = 0, stride = 1;
         if (!readInt(query, QStringLiteral("x"), &x) ||
             !readInt(query, QStringLiteral("y"), &y) ||
             !readInt(query, QStringLiteral("width"), &width) ||
-            !readInt(query, QStringLiteral("height"), &height))
+            !readInt(query, QStringLiteral("height"), &height) ||
+            (query.hasQueryItem(QStringLiteral("stride")) &&
+             !readInt(query, QStringLiteral("stride"), &stride)))
             return errorResponse(QStringLiteral("Invalid inundation raster window"), Status::BadRequest);
         QString error;
         const QByteArray result = this->service.staticInundationDepthWindow(
-            id, scenario_id, x, y, width, height, &error);
+            id, scenario_id, x, y, width, height, &error, stride);
         if (!error.isEmpty())
             return errorResponse(error, statusForError(error, Status::InternalServerError));
         return HttpResponse(QByteArrayLiteral("application/vnd.aowis.raster-f32le"), result);

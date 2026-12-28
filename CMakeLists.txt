@@ -154,6 +154,8 @@ if(AOWIS_HYDROLOGY_BUILD_SERVICE)
         src/service/catchment_tasks.cpp
         src/service/coupled_simulation.cpp
         src/service/storms.cpp
+        src/service/calculation_estimate.h
+        src/service/calculation_estimate.cpp
         src/service/terrain_source.cpp
         src/service/native_cell_elevations.h
         src/service/service_limits.h
@@ -228,6 +230,12 @@ if(AOWIS_HYDROLOGY_BUILD_SERVER)
                     "$<TARGET_FILE:aowis-server-hydrology>")
             set_tests_properties(aowis-hydrology-http-contract PROPERTIES
                 LABELS "hydrology;aowis;http-contract" TIMEOUT 120 RUN_SERIAL TRUE)
+            add_test(NAME aowis-hydrology-regional-storms
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_regional_storms.py"
+                    "$<TARGET_FILE:aowis-server-hydrology>")
+            set_tests_properties(aowis-hydrology-regional-storms PROPERTIES
+                LABELS "hydrology;aowis;http-contract" TIMEOUT 120)
         endif()
     endif()
 endif()

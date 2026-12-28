@@ -1,13 +1,13 @@
 #include <aowis/hydrology/depression_hierarchy.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <limits>
-#include <numeric>
 #include <queue>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 
 namespace Aowis::Hydrology
@@ -54,71 +54,150 @@ bool isBoundary(const ElevationGrid &grid, std::uint64_t index,
     return false;
 }
 
-struct DisjointComponents
+// A cell with its elevation as an integer that sorts like the elevation.
+struct SortedCell
 {
-    explicit DisjointComponents(std::size_t count)
-        : roots(count, -1), sizes(count, 0), areas(count, 0.0),
-          minimum_heights(count, 0.0), relative_height_area(count, 0.0),
-          open(count, 0), basin(count, -1) {}
+    std::uint32_t key;
+    std::uint32_t index;
+};
 
-    std::vector<std::int64_t> roots;
-    std::vector<std::uint64_t> sizes;
-    std::vector<double> areas;
-    // The datum is the component minimum, avoiding cancellation of two
-    // enormous absolute-height*area values for shallow basins.
-    std::vector<double> minimum_heights;
-    std::vector<double> relative_height_area;
-    std::vector<std::uint8_t> open;
-    std::vector<std::int64_t> basin;
+std::uint32_t elevationKey(float elevation)
+{
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(elevation + 0.0f); // -0 becomes +0
+    return (bits & 0x80000000U) != 0 ? ~bits : bits | 0x80000000U;
+}
 
-    std::uint64_t find(std::uint64_t index)
+float keyElevation(std::uint32_t key)
+{
+    return std::bit_cast<float>((key & 0x80000000U) != 0 ? key & 0x7FFFFFFFU : ~key);
+}
+
+// Cells by ascending elevation, equal ones by index. A stable radix sort reads
+// memory in order, which a comparison sort of indices would not.
+std::vector<SortedCell> cellsByElevation(const ElevationGrid &source, bool reject_interior_nodata,
+                                         const std::atomic<bool> *cancel_requested)
+{
+    constexpr int bits = 11;
+    constexpr std::uint32_t buckets = 1U << bits;
+    std::array<std::vector<std::uint64_t>, 3> starts;
+    for (std::vector<std::uint64_t> &counts : starts) counts.assign(buckets, 0);
+    std::vector<SortedCell> cells;
+    cells.reserve(source.elevations_m.size());
+    std::uint64_t index = 0;
+    for (std::uint32_t row = 0; row < source.rows; ++row)
     {
-        std::uint64_t root = index;
-        while (this->roots[std::size_t(root)] != std::int64_t(root))
-            root = std::uint64_t(this->roots[std::size_t(root)]);
-        while (index != root)
+        checkCancelled(cancel_requested);
+        for (std::uint32_t column = 0; column < source.columns; ++column, ++index)
         {
-            const std::uint64_t next = std::uint64_t(this->roots[std::size_t(index)]);
-            this->roots[std::size_t(index)] = std::int64_t(root);
-            index = next;
+            const float height = source.elevations_m[std::size_t(index)];
+            if (!std::isfinite(height))
+            {
+                if (reject_interior_nodata && row > 0 && row + 1 < source.rows &&
+                    column > 0 && column + 1 < source.columns)
+                    throw std::invalid_argument("Interior NoData in depression analysis domain");
+                continue;
+            }
+            const std::uint32_t key = elevationKey(height);
+            cells.push_back({key, std::uint32_t(index)});
+            for (std::size_t pass = 0; pass < starts.size(); ++pass)
+                ++starts[pass][(key >> (bits * int(pass))) & (buckets - 1)];
         }
+    }
+    std::vector<SortedCell> sorted(cells.size());
+    for (std::size_t pass = 0; pass < starts.size(); ++pass)
+    {
+        std::uint64_t start = 0;
+        for (std::uint64_t &bucket : starts[pass]) start += std::exchange(bucket, start);
+        std::uint64_t steps = 0;
+        for (const SortedCell &cell : cells)
+        {
+            if ((++steps & 0xFFFFFU) == 0) checkCancelled(cancel_requested);
+            sorted[std::size_t(starts[pass][(cell.key >> (bits * int(pass))) & (buckets - 1)]++)] = cell;
+        }
+        cells.swap(sorted);
+    }
+    return cells;
+}
+
+// The connected ponds while the water level rises. Every flooded cell stores
+// the number of a component; only cells that start a new pond create one, so
+// this takes four bytes per cell plus a record per local minimum.
+class Ponds
+{
+public:
+    struct Component
+    {
+        std::uint32_t root = 0;
+        bool open = false;
+        std::int64_t basin = -1;
+        std::uint64_t cells = 0;
+        double area = 0.0;
+        // The datum is the component minimum, avoiding cancellation of two
+        // enormous absolute-height*area values for shallow basins.
+        double minimum_height = 0.0;
+        double relative_height_area = 0.0;
+    };
+
+    std::uint32_t create(double height)
+    {
+        const std::uint32_t id = std::uint32_t(this->components.size());
+        Component component;
+        component.root = id;
+        component.minimum_height = height;
+        this->components.push_back(component);
+        return id;
+    }
+
+    Component &at(std::uint32_t id) { return this->components[std::size_t(id)]; }
+
+    std::uint32_t find(std::uint32_t id)
+    {
+        std::uint32_t root = id;
+        while (at(root).root != root) root = at(root).root;
+        while (id != root) id = std::exchange(at(id).root, root);
         return root;
     }
 
-    std::uint64_t unite(std::uint64_t left, std::uint64_t right)
+    void addCells(std::uint32_t root, double height, std::uint64_t cells, double area)
     {
-        left = find(left);
-        right = find(right);
+        Component &component = at(root);
+        component.cells += cells;
+        component.area += area;
+        component.relative_height_area += (height - component.minimum_height) * area;
+    }
+
+    std::uint32_t unite(std::uint32_t left, std::uint32_t right)
+    {
         if (left == right) return left;
-        if (this->sizes[std::size_t(left)] < this->sizes[std::size_t(right)] ||
-            (this->sizes[std::size_t(left)] == this->sizes[std::size_t(right)] && right < left))
+        if (at(left).cells < at(right).cells ||
+            (at(left).cells == at(right).cells && right < left))
             std::swap(left, right);
-        this->roots[std::size_t(right)] = std::int64_t(left);
-        this->sizes[std::size_t(left)] += this->sizes[std::size_t(right)];
-        this->areas[std::size_t(left)] += this->areas[std::size_t(right)];
-        const double reference = std::min(this->minimum_heights[std::size_t(left)],
-                                          this->minimum_heights[std::size_t(right)]);
-        this->relative_height_area[std::size_t(left)] +=
-            this->relative_height_area[std::size_t(right)] +
-            (this->minimum_heights[std::size_t(left)] - reference) *
-                (this->areas[std::size_t(left)] - this->areas[std::size_t(right)]) +
-            (this->minimum_heights[std::size_t(right)] - reference) *
-                this->areas[std::size_t(right)];
-        this->minimum_heights[std::size_t(left)] = reference;
-        this->open[std::size_t(left)] |= this->open[std::size_t(right)];
+        Component &into = at(left);
+        Component &from = at(right);
+        const double reference = std::min(into.minimum_height, from.minimum_height);
+        into.relative_height_area += from.relative_height_area +
+            (into.minimum_height - reference) * into.area +
+            (from.minimum_height - reference) * from.area;
+        into.area += from.area;
+        into.cells += from.cells;
+        into.minimum_height = reference;
+        into.open = into.open || from.open;
+        from.root = left;
         return left;
     }
+
+private:
+    std::vector<Component> components;
 };
 
 // When the component first reaches its saddle, only cells BELOW the saddle
 // have accumulated water. The new saddle cells themselves contribute zero.
-void finishBasin(DepressionHierarchy &result, DisjointComponents &components,
-                 std::uint64_t component_root, double saddle, std::uint64_t saddle_cell,
+void finishBasin(DepressionHierarchy &result, const Ponds::Component &pond,
+                 double saddle, std::uint64_t saddle_cell,
                  bool to_boundary, std::int64_t parent)
 {
-    const std::int64_t id = components.basin[std::size_t(component_root)];
-    if (id < 0) return;
-    DepressionBasin &basin = result.basins[std::size_t(id)];
+    if (pond.basin < 0) return;
+    DepressionBasin &basin = result.basins[std::size_t(pond.basin)];
     if (std::isfinite(basin.spill_elevation_m))
         throw std::runtime_error("Depression hierarchy attempted to finalize a basin twice");
     basin.spill_elevation_m = saddle;
@@ -126,11 +205,9 @@ void finishBasin(DepressionHierarchy &result, DisjointComponents &components,
     basin.spills_to_domain_boundary = to_boundary;
     basin.parent_index = parent;
     basin.capacity_at_spill_m3 = std::max(0.0,
-        (saddle - components.minimum_heights[std::size_t(component_root)]) *
-            components.areas[std::size_t(component_root)] -
-        components.relative_height_area[std::size_t(component_root)]);
-    basin.area_below_spill_m2 = components.areas[std::size_t(component_root)];
-    basin.cells_below_spill = components.sizes[std::size_t(component_root)];
+        (saddle - pond.minimum_height) * pond.area - pond.relative_height_area);
+    basin.area_below_spill_m2 = pond.area;
+    basin.cells_below_spill = pond.cells;
 }
 
 } // namespace
@@ -145,30 +222,10 @@ DepressionHierarchy buildDepressionHierarchy(
         throw std::invalid_argument("Invalid source elevation raster for depression hierarchy");
     validateRasterGeometry(source.geometry, source.columns, source.rows);
     const std::uint64_t cell_count = std::uint64_t(source.columns) * source.rows;
-    if (cell_count > std::uint64_t(std::numeric_limits<std::int64_t>::max()))
+    if (cell_count > MaximumGridCells)
         throw std::invalid_argument("Depression hierarchy raster too large");
-    std::vector<std::uint64_t> sorted;
-    sorted.reserve(std::size_t(cell_count));
-    for (std::uint64_t index = 0; index < cell_count; ++index)
-    {
-        if ((index & 4095U) == 0) checkCancelled(cancel_requested);
-        const float height = source.elevations_m[std::size_t(index)];
-        if (!std::isfinite(height))
-        {
-            if (reject_interior_nodata && index / source.columns > 0 &&
-                index / source.columns + 1 < source.rows &&
-                index % source.columns > 0 && index % source.columns + 1 < source.columns)
-                throw std::invalid_argument("Interior NoData in depression analysis domain");
-            continue;
-        }
-        sorted.push_back(index);
-    }
-    std::sort(sorted.begin(), sorted.end(), [&source](std::uint64_t left, std::uint64_t right)
-    {
-        const float l = source.elevations_m[std::size_t(left)];
-        const float r = source.elevations_m[std::size_t(right)];
-        return l == r ? left < right : l < r;
-    });
+    const std::vector<SortedCell> sorted =
+        cellsByElevation(source, reject_interior_nodata, cancel_requested);
 
     // A raster row has one metric cell area under the current raster
     // geometry contract. GeographicLib polygon evaluation is expensive;
@@ -182,68 +239,85 @@ DepressionHierarchy buildDepressionHierarchy(
             rasterRowCellAreaM2(source.geometry, source.columns, row);
     }
 
-    DisjointComponents components{std::size_t(cell_count)};
     DepressionHierarchy result;
     result.valid_cells = sorted.size();
     result.columns = source.columns;
     result.rows = source.rows;
-    std::vector<std::uint32_t> activation_stamp(std::size_t(cell_count), 0);
-    std::uint32_t stamp = 0;
-    // Reuse the small vectors across basins. A real-world DEM can have
-    // thousands of individual saddle elevations and local minima.
-    std::vector<std::uint64_t> roots;
-    std::vector<std::uint64_t> closed;
-    roots.reserve(16);
-    closed.reserve(8);
-    const auto processPlateau = [&](std::uint64_t plateau_key,
-                                    const std::vector<std::uint64_t> &pixels,
-                                    float height)
+
+    // Component numbers of flooded cells, or one of these.
+    constexpr std::uint32_t dry = 0xFFFFFFFFU;     // above the water, or no data
+    constexpr std::uint32_t rising = 0xFFFFFFFEU;  // at the current level, not handled yet
+    constexpr std::uint32_t current = 0xFFFFFFFDU; // in the plateau being handled
+    Ponds ponds;
+    std::vector<std::uint32_t> pond_of(std::size_t(cell_count), dry);
+    // Reused across plateaus. Equal-elevation cells are handled together, which
+    // avoids inventing a basin for every pixel in a flat depression floor.
+    std::vector<std::uint32_t> plateau;
+    std::vector<std::uint32_t> neighbours;
+    std::vector<std::uint32_t> closed;
+
+    const auto floodPlateau = [&](std::uint32_t first_cell, double height)
     {
-        checkCancelled(cancel_requested);
-        std::uint64_t plateau = components.find(plateau_key);
-        roots.clear();
-        roots.push_back(plateau);
-        for (const std::uint64_t index : pixels)
+        plateau.assign(1, first_cell);
+        neighbours.clear();
+        pond_of[std::size_t(first_cell)] = current;
+        bool open = false;
+        double area = 0.0;
+        for (std::size_t at = 0; at < plateau.size(); ++at)
+        {
+            if ((at & 0xFFFFU) == 0xFFFFU) checkCancelled(cancel_requested);
+            const std::uint64_t index = plateau[at];
+            area += row_cell_areas[std::size_t(index / source.columns)];
+            open = open || isBoundary(source, index, !reject_interior_nodata);
             for (int direction = 0; direction < 8; ++direction)
             {
                 std::uint64_t other = 0;
-                if (adjacent(source, index, direction, &other) &&
-                    components.roots[std::size_t(other)] >= 0 &&
-                    activation_stamp[std::size_t(other)] != stamp)
-                    roots.push_back(components.find(other));
+                if (!adjacent(source, index, direction, &other)) continue;
+                std::uint32_t &pond = pond_of[std::size_t(other)];
+                if (pond == rising)
+                {
+                    pond = current;
+                    plateau.push_back(std::uint32_t(other));
+                }
+                else if (pond < current)
+                {
+                    pond = ponds.find(pond);
+                    if (neighbours.empty() || neighbours.back() != pond) neighbours.push_back(pond);
+                }
             }
-        for (std::uint64_t &root : roots)
-            root = components.find(root);
-        std::sort(roots.begin(), roots.end());
-        roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
-        const std::uint64_t saddle_cell = pixels.front();
-        bool open = false;
+        }
+        if (open) result.has_open_boundary = true;
+        std::sort(neighbours.begin(), neighbours.end());
+        neighbours.erase(std::unique(neighbours.begin(), neighbours.end()), neighbours.end());
         closed.clear();
-        for (const std::uint64_t root : roots)
+        for (const std::uint32_t pond : neighbours)
         {
-            if (components.open[std::size_t(root)] != 0)
-                open = true;
-            else if (components.basin[std::size_t(root)] >= 0)
-                closed.push_back(root);
+            if (ponds.at(pond).open) open = true;
+            else if (ponds.at(pond).basin >= 0) closed.push_back(pond);
         }
 
         std::int64_t next_basin = -1;
         if (open)
         {
-            for (const std::uint64_t root : closed)
-                finishBasin(result, components, root, double(height), saddle_cell, true, -1);
+            for (const std::uint32_t pond : closed)
+                finishBasin(result, ponds.at(pond), height, first_cell, true, -1);
         }
         else if (closed.size() >= 2)
         {
-            const std::uint64_t id = result.basins.size();
+            // Children in ascending order, like in a decoded archive.
+            std::sort(closed.begin(), closed.end(), [&ponds](std::uint32_t left, std::uint32_t right)
+            {
+                return ponds.at(left).basin < ponds.at(right).basin;
+            });
+            next_basin = std::int64_t(result.basins.size());
             DepressionBasin parent;
-            parent.index = id;
-            parent.spill_cell = saddle_cell;
+            parent.index = std::uint64_t(next_basin);
+            parent.spill_cell = first_cell;
             parent.formation_elevation_m = height;
             parent.minimum_elevation_m = std::numeric_limits<double>::infinity();
-            for (const std::uint64_t root : closed)
+            for (const std::uint32_t pond : closed)
             {
-                const std::uint64_t child_id = std::uint64_t(components.basin[std::size_t(root)]);
+                const std::uint64_t child_id = std::uint64_t(ponds.at(pond).basin);
                 const DepressionBasin &child = result.basins[std::size_t(child_id)];
                 if (child.minimum_elevation_m < parent.minimum_elevation_m)
                 {
@@ -251,97 +325,50 @@ DepressionHierarchy buildDepressionHierarchy(
                     parent.minimum_cell = child.minimum_cell;
                 }
                 parent.child_indices.push_back(child_id);
+                finishBasin(result, ponds.at(pond), height, first_cell, false, next_basin);
             }
-            for (const std::uint64_t root : closed)
-                finishBasin(result, components, root, double(height), saddle_cell,
-                            false, std::int64_t(id));
             result.basins.push_back(std::move(parent));
-            next_basin = std::int64_t(id);
         }
         else if (closed.size() == 1)
-            next_basin = components.basin[std::size_t(closed.front())];
-        else if (!open)
+            next_basin = ponds.at(closed.front()).basin;
+        else
         {
             // Newly appearing isolated flat plateau: local minimum.
             next_basin = std::int64_t(result.basins.size());
             DepressionBasin leaf;
             leaf.index = std::uint64_t(next_basin);
-            leaf.minimum_cell = pixels.front();
+            leaf.minimum_cell = first_cell;
             leaf.minimum_elevation_m = height;
             leaf.formation_elevation_m = height;
-            leaf.spill_cell = pixels.front();
+            leaf.spill_cell = first_cell;
             result.basins.push_back(std::move(leaf));
         }
-        for (const std::uint64_t root : roots)
-            plateau = components.unite(plateau, root);
-        plateau = components.find(plateau);
-        components.basin[std::size_t(plateau)] = open ? -1 : next_basin;
-        components.open[std::size_t(plateau)] = open ? 1 : 0;
+
+        std::uint32_t pond = neighbours.empty() ? ponds.create(height) : neighbours.front();
+        for (const std::uint32_t other : neighbours) pond = ponds.unite(pond, other);
+        ponds.addCells(pond, height, plateau.size(), area);
+        ponds.at(pond).basin = next_basin;
+        ponds.at(pond).open = open;
+        for (const std::uint32_t cell : plateau) pond_of[std::size_t(cell)] = pond;
     };
-    std::vector<std::uint64_t> singleton_plateau(1);
-    std::size_t first = 0;
-    while (first < sorted.size())
+
+    std::uint64_t steps = 0;
+    for (std::size_t first = 0; first < sorted.size();)
     {
-        checkCancelled(cancel_requested);
-        std::size_t end = first + 1;
-        const float height = source.elevations_m[std::size_t(sorted[first])];
-        while (end < sorted.size() && source.elevations_m[std::size_t(sorted[end])] == height)
-            ++end;
-        ++stamp;
-        for (std::size_t at = first; at < end; ++at)
+        const std::uint32_t key = sorted[first].key;
+        std::size_t end = first;
+        for (; end < sorted.size() && sorted[end].key == key; ++end)
         {
-            const std::uint64_t index = sorted[at];
-            components.roots[std::size_t(index)] = std::int64_t(index);
-            components.sizes[std::size_t(index)] = 1;
-            const double area = row_cell_areas[std::size_t(index / source.columns)];
-            components.areas[std::size_t(index)] = area;
-            components.minimum_heights[std::size_t(index)] = height;
-            components.relative_height_area[std::size_t(index)] = 0.0;
-            components.open[std::size_t(index)] = isBoundary(
-                source, index, !reject_interior_nodata) ? 1 : 0;
-            if (components.open[std::size_t(index)] != 0)
-                result.has_open_boundary = true;
-            activation_stamp[std::size_t(index)] = stamp;
+            if ((++steps & 4095U) == 0) checkCancelled(cancel_requested);
+            pond_of[std::size_t(sorted[end].index)] = rising;
         }
-        // A unique elevation is already a one-cell plateau. Avoid constructing
-        // a hash map and sorting plateau groups in this extremely common case;
-        // retain precisely the same saddle and component handling as above.
-        if (end == first + 1)
+        const double height = keyElevation(key);
+        for (; first < end; ++first)
         {
-            singleton_plateau.front() = sorted[first];
-            processPlateau(sorted[first], singleton_plateau, height);
-            first = end;
-            continue;
+            if ((++steps & 4095U) == 0) checkCancelled(cancel_requested);
+            if (pond_of[std::size_t(sorted[first].index)] == rising)
+                floodPlateau(sorted[first].index, height);
         }
-        // Process equal-elevation plateaus together. This avoids inventing
-        // an individual basin for every pixel in a flat depression floor.
-        for (std::size_t at = first; at < end; ++at)
-        {
-            const std::uint64_t index = sorted[at];
-            for (int direction = 0; direction < 8; ++direction)
-            {
-                std::uint64_t other = 0;
-                if (adjacent(source, index, direction, &other) &&
-                    activation_stamp[std::size_t(other)] == stamp)
-                    components.unite(index, other);
-            }
-        }
-        std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> plateaus;
-        plateaus.reserve(end - first);
-        for (std::size_t at = first; at < end; ++at)
-        {
-            const std::uint64_t index = sorted[at];
-            plateaus[components.find(index)].push_back(index);
-        }
-        // Stable ordering is important for basin IDs and reproducible tests.
-        std::vector<std::uint64_t> plateau_roots;
-        plateau_roots.reserve(plateaus.size());
-        for (const std::pair<const std::uint64_t, std::vector<std::uint64_t>> &entry : plateaus)
-            plateau_roots.push_back(entry.first);
-        std::sort(plateau_roots.begin(), plateau_roots.end());
-        for (const std::uint64_t plateau_key : plateau_roots)
-            processPlateau(plateau_key, plateaus.at(plateau_key), height);
-        first = end;
     }
     return result;
 }

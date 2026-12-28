@@ -330,6 +330,46 @@ double cellCoverage(const std::vector<RowPolygon> &polygons, double x)
         throw std::runtime_error("Invalid polygon union area at rainfall cell");
     return std::clamp(area, 0.0, 1.0);
 }
+
+using ColumnRange = std::pair<std::uint32_t, std::uint32_t>;
+
+void addEdgeColumns(const Ring &ring, double y, std::uint32_t columns,
+                    std::vector<ColumnRange> *ranges)
+{
+    for (std::size_t i = 0; i < ring.size(); ++i)
+    {
+        const Point &a = ring[i];
+        const Point &b = ring[(i + 1) % ring.size()];
+        if (a.y == b.y && (a.y == y || a.y == y + 1.0)) continue; // along the row, cuts no cell
+        const double first = std::floor(std::min(a.x, b.x)) - 1.0;
+        const double last = std::floor(std::max(a.x, b.x)) + 2.0;
+        if (last <= 0.0 || first >= columns) continue;
+        ranges->emplace_back(std::uint32_t(std::max(0.0, first)),
+                             std::uint32_t(std::min(double(columns), last)));
+    }
+}
+
+// The columns [first, second) of a row that a polygon edge can pass through.
+// The covered fraction is the same in all columns between two such ranges.
+std::vector<ColumnRange> edgeColumns(const std::vector<RowPolygon> &polygons, double y,
+                                     std::uint32_t columns)
+{
+    std::vector<ColumnRange> ranges;
+    for (const RowPolygon &polygon : polygons)
+    {
+        addEdgeColumns(polygon.exterior, y, columns, &ranges);
+        for (const Ring &hole : polygon.holes) addEdgeColumns(hole, y, columns, &ranges);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    std::vector<ColumnRange> merged;
+    for (const ColumnRange &range : ranges)
+    {
+        if (!merged.empty() && range.first <= merged.back().second)
+            merged.back().second = std::max(merged.back().second, range.second);
+        else merged.push_back(range);
+    }
+    return merged;
+}
 } // namespace
 
 RainfallRunoff calculateRainfallRunoff(const ElevationGrid &grid,
@@ -346,7 +386,7 @@ RainfallRunoff calculateRainfallRunoff(const ElevationGrid &grid,
         !std::isfinite(scenario.effective_runoff_fraction) ||
         scenario.effective_runoff_fraction < 0.0 ||
         scenario.effective_runoff_fraction > 1.0 ||
-        maximum_examined_cells == 0 || maximum_examined_cells > 10000000)
+        maximum_examined_cells == 0)
         throw std::invalid_argument("Invalid rainfall scenario or DEM grid");
 
     std::vector<Polygon> polygons;
@@ -394,7 +434,7 @@ RainfallRunoff calculateRainfallRunoff(const ElevationGrid &grid,
     if (std::uint64_t(x1-x0) * (y1-y0) > maximum_examined_cells)
         throw std::invalid_argument("Too many DEM cells within rainfall polygon bounding box");
 
-    long double area_sum = 0.0;
+    long double area_sum = 0.0; // sums of whole rows keep rounding errors small
     const double depth_m = scenario.depth_mm / 1000.0;
     for (std::uint32_t y = y0; y < y1; ++y)
     {
@@ -402,10 +442,21 @@ RainfallRunoff calculateRainfallRunoff(const ElevationGrid &grid,
             throw std::runtime_error("Rainfall calculation canceled");
         const std::vector<RowPolygon> row = rowPolygons(polygons, double(y));
         if (row.empty()) continue;
+        long double row_area = 0.0;
         const double cell_area = rasterRowCellAreaM2(grid.geometry, grid.columns, y);
+        const std::vector<ColumnRange> edges = edgeColumns(row, double(y), grid.columns);
+        std::size_t next_edge = 0;
+        std::uint32_t constant_until = x0;
+        double fraction = 0.0;
         for (std::uint32_t x = x0; x < x1; ++x)
         {
-            const double fraction = cellCoverage(row, double(x));
+            if (x >= constant_until)
+            {
+                fraction = cellCoverage(row, double(x));
+                while (next_edge < edges.size() && edges[next_edge].second <= x) ++next_edge;
+                if (next_edge == edges.size()) constant_until = x1;
+                else constant_until = x < edges[next_edge].first ? edges[next_edge].first : x + 1;
+            }
             if (fraction <= 1.0e-9) continue;
             const std::size_t index = std::size_t(y) * grid.columns + x;
             if (!std::isfinite(grid.elevations_m[index]))
@@ -416,11 +467,12 @@ RainfallRunoff calculateRainfallRunoff(const ElevationGrid &grid,
             result.covered_fraction[index] = float(fraction);
             result.runoff_volume_m3[index] = cell_area * fraction * depth_m *
                                               scenario.effective_runoff_fraction;
-            area_sum += cell_area * fraction;
+            row_area += cell_area * fraction;
             ++result.wet_cells;
             if (x == 0 || y == 0 || x + 1 == grid.columns || y + 1 == grid.rows)
                 result.touches_domain_boundary = true;
         }
+        area_sum += row_area;
     }
     result.covered_area_m2 = double(area_sum);
     result.gross_rainfall_volume_m3 = double(area_sum * depth_m);

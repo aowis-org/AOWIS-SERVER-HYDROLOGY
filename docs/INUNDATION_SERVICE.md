@@ -127,7 +127,7 @@ Per saved rainfall scenario:
 
 - `redistribution-v1.aowbin` is the authoritative **cached volume allocation** for reconstruction.
 - `inundation-v2.f32` stores float32 depth samples **only when the physical model is available**.
-- `inundation-v2.json` is the versioned **commit marker**, with grid dimensions, source fingerprint, physical status, reconstructed statistics, active-basin surface metadata, and one SHA-256 hash per row.
+- `inundation-v2.json` is the versioned **commit marker**, with grid dimensions, source fingerprint, physical status, reconstructed statistics, active-basin surface metadata (at most 10,000 surfaces; `surface_count` has their number), and the SHA-256 hash of the depth file. Results of earlier versions have one hash per row and stay readable.
 
 The depth file and manifest use atomic `QSaveFile` commits, **manifest last**. An interrupted computation must not publish a partially populated new manifest. If the immutable DEM, rainfall inputs, or redistribution cache bytes change, the content-based fingerprint no longer matches and the derived result must be rebuilt. The fingerprint uses SHA-256 source identities and a numerical-algorithm version tag, with per-file verification memoized by filesystem change token; it is not a security guarantee against hostile filesystem tampering. Previously published timestamp-based inundation caches are rebuilt once after this change. Hashes catch accidental depth-row corruption when requested; they are not an access-control feature. Corruption detected during a depth GET removes the derived manifest so a subsequent POST can regenerate the cache.
 
@@ -137,7 +137,7 @@ Valid derived outputs survive a service restart. Transient worker UUIDs and queu
 
 - The reconstruction uses the existing single-worker derived-analysis thread pool, shared with redistribution. Only one derived task executes at a time, avoiding simultaneous large terrain allocations.
 - At most **eight inundation tasks** may be running/queued in one service instance. Duplicate POSTs for the same scenario reuse the **same task UUID** while the work is queued, running, or has just completed with a valid cache. The submission path rechecks a completed task's committed cache under the task-table lock, avoiding a race between its initial cache lookup and worker completion. If the cache is missing, stale, or invalidated after completion, a new POST creates a new UUID and rebuilds it.
-- The raster reconstruction uses the server's `maximum_cells` limit and an additional **100,000-row** limit for per-row checksum metadata. It remains an in-memory algorithm, not an out-of-core solver.
+- The raster reconstruction has no cell limit of its own: the terrain analysis was admitted by `max_cells`. It remains an in-memory algorithm, not an out-of-core solver.
 - Cancellation is cooperative during data loading, basin reconstruction and file writing. It is not guaranteed to stop instantly. A cancellation request does not delete an already completed immutable cache.
 - Derived cache creation reads all required original DEM elevations and the basin hierarchy. Subsequent window GETs read only requested raster rows plus their metadata.
 

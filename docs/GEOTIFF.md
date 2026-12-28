@@ -13,7 +13,7 @@ Supported source constraints:
 - Recursively reads `.tif`/`.tiff` in the configured directory. If any filename ends in `_DEM.tif` or `_DEM.tiff` (case-insensitive), only those source DEM files are included; Copernicus ancillary layers such as `_EDM.tif` must not be interpreted as elevations. For custom TIFF names, put only elevation rasters in that directory.
 - The analysis job supplies one WGS84 rectangular grid; adjacent source DEMs are sampled together through GDAL's mosaic/warp machinery. **Nearest-neighbor** sampling retains original cell elevations instead of inventing interpolated heights. A configured 30 m output grid does not necessarily coincide with native 1-arcsecond pixels; the job response reports the actual grid geometry.
 - **Every requested cell must be covered by finite DEM data.** A missing source tile, internal NoData hole, or missing outer boundary value fails the job with the count of missing cells and the first missing grid coordinate. We do not treat missing source coverage as a natural drainage outlet.
-- Requested grids are limited by `server/max_cells` (default 10 million); reading and computing are still in-memory. The reader remains in-memory; larger input-domain and out-of-core policies require separate design and validation.
+- Requested grids are limited by `server/max_cells` (default: what fits into the free memory); reading and computing are still in-memory. The reader remains in-memory; larger input-domain and out-of-core policies require separate design and validation.
 
 ## Use as a development and test input
 

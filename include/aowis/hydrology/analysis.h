@@ -40,9 +40,26 @@ struct AnalysisOptions
     std::uint32_t maximum_breach_candidates = 2000;
 };
 
+// Cells are numbered with 32 bits in the large working arrays.
+inline constexpr std::uint64_t MaximumGridCells = 0xFFFFFFF0ULL;
+
+struct AnalysisStatistics
+{
+    std::uint64_t conditioned_cell_count = 0;
+    float maximum_fill_m = 0.0f;
+    std::uint64_t breached_cell_count = 0;
+    std::uint32_t accepted_breach_paths = 0;
+    std::uint32_t rejected_breach_candidates = 0;
+    double breach_excavation_m3 = 0.0;
+    float maximum_breach_cut_m = 0.0f;
+    std::uint64_t potential_fill_cell_count = 0;
+    double potential_fill_volume_m3 = 0.0;
+    float maximum_potential_fill_m = 0.0f;
+};
+
 // Downstream is a linear cell index, or -1 for boundary outlets, true sinks,
 // and no-data cells. Arrays contain one entry per input cell.
-struct AnalysisResult
+struct AnalysisResult : AnalysisStatistics
 {
     ElevationGrid source;
     // Routing terrain: physical fill level if enabled, otherwise source DEM.
@@ -55,19 +72,53 @@ struct AnalysisResult
     std::vector<std::int64_t> downstream;
     std::vector<std::uint64_t> upstream_cell_count;
     std::vector<double> upstream_area_m2;
-    std::uint64_t conditioned_cell_count = 0;
-    float maximum_fill_m = 0.0f;
     // Cut-depth diagnostics only for accepted constrained breaches. Cuts are
     // negative elevation changes, and are not inferred rainfall volumes.
     std::vector<float> breach_cut_depth_m;
-    std::uint64_t breached_cell_count = 0;
-    std::uint32_t accepted_breach_paths = 0;
-    std::uint32_t rejected_breach_candidates = 0;
-    double breach_excavation_m3 = 0.0;
-    float maximum_breach_cut_m = 0.0f;
-    std::uint64_t potential_fill_cell_count = 0;
-    double potential_fill_volume_m3 = 0.0;
-    float maximum_potential_fill_m = 0.0f;
+};
+
+// A D8 link as one byte: 0 to 7 are E, SE, S, SW, W, NW, N, NE.
+inline constexpr std::uint8_t NoDownstream = 255;
+
+inline std::int64_t downstreamCell(std::uint32_t columns, std::uint64_t cell,
+                                   std::uint8_t direction)
+{
+    if (direction == NoDownstream) return -1;
+    constexpr int dx[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+    constexpr int dy[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    return std::int64_t(cell) + std::int64_t(dy[direction]) * std::int64_t(columns) + dx[direction];
+}
+
+// The same result as AnalysisResult in about a third of the memory, for large
+// grids: links take one byte, and what follows from other arrays is calculated
+// on access.
+struct CompactAnalysis : AnalysisStatistics
+{
+    ElevationGrid source;
+    std::vector<float> conditioned_elevations_m;
+    // Empty when it equals the conditioned terrain.
+    std::vector<float> separate_filled_elevations_m;
+    std::vector<std::uint8_t> directions;
+    std::vector<std::uint32_t> upstream_cell_count;
+    std::vector<double> upstream_area_m2;
+
+    std::int64_t downstreamCell(std::uint64_t cell) const
+    {
+        return Hydrology::downstreamCell(this->source.columns, cell,
+                                         this->directions[std::size_t(cell)]);
+    }
+    float potentialFillDepth(std::uint64_t cell) const
+    {
+        const std::vector<float> &filled = this->separate_filled_elevations_m.empty()
+            ? this->conditioned_elevations_m : this->separate_filled_elevations_m;
+        return filled[std::size_t(cell)] - this->source.elevations_m[std::size_t(cell)];
+    }
+    float breachCutDepth(std::uint64_t cell) const
+    {
+        const float cut = this->source.elevations_m[std::size_t(cell)] -
+            this->conditioned_elevations_m[std::size_t(cell)];
+        return cut < 0.0f ? 0.0f : cut; // keeps NaN at missing cells
+    }
 };
 
 // Throws std::invalid_argument on malformed data and std::runtime_error on
@@ -75,6 +126,16 @@ struct AnalysisResult
 AnalysisResult analyze(const ElevationGrid &grid,
                        const AnalysisOptions &options = {},
                        const std::atomic<bool> *cancel_requested = nullptr);
+
+// Takes the terrain over instead of copying it; pass std::move(grid).
+CompactAnalysis analyzeCompact(ElevationGrid source,
+                               const AnalysisOptions &options = {},
+                               const std::atomic<bool> *cancel_requested = nullptr);
+
+// dryD8Downstream() with one byte per cell; see downstreamCell().
+std::vector<std::uint8_t> dryD8Directions(const ElevationGrid &grid,
+                                          bool reject_interior_nodata = true,
+                                          const std::atomic<bool> *cancel_requested = nullptr);
 
 // Dry D8 links of the UNMODIFIED DEM (no fill, no breach), identical to
 // analyze(grid, {fill_depressions=false, breach_depressions=false,
