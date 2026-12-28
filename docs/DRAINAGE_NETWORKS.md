@@ -172,6 +172,9 @@ vertices. Its properties are `x`, `y`, `contributing_cells`, `contributing_area_
 - The mask of such a task cannot be read, nor the outline of a mask task (400).
 - `/status` has `"catchment_outlines": true` on servers with this feature.
 
+To draw streams with their direction at any scale, use `/waterways`; see
+[Storm flow](STORM_FLOW.md).
+
 For `affected-network`, all source cells within the supplied geographic
 polygon are followed downstream to a sink or the analysis boundary. The
 output is a GeoJSON FeatureCollection of **thresholded channel** portions of

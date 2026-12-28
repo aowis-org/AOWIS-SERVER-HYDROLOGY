@@ -6,6 +6,7 @@
 #include <aowis/hydrology/rainfall.h>
 #include <aowis/hydrology/spatial_queries.h>
 #include <aowis/hydrology/terrain_source.h>
+#include <aowis/hydrology/waterways.h>
 
 #include <QByteArray>
 #include <QFile>
@@ -178,6 +179,9 @@ public:
                                      const DrainageWindow &window, QString *error) const;
     QJsonObject watershedBoundary(const QString &id, int x, int y,
                                   QString *error) const;
+    // Streams with their flow direction for drawing them at one scale, for a
+    // terrain of any size; see docs/STORM_FLOW.md.
+    QJsonObject waterways(const QString &id, const WaterwayRequest &request, QString *error) const;
     // A WGS84 GeoJSON Polygon/MultiPolygon rainfall *selection*. Returns
     // the topologically downstream-affected channels, not rainfall volumes.
     QJsonObject affectedNetwork(const QString &id, const QJsonObject &request,
@@ -247,6 +251,18 @@ public:
     bool cancelStaticInundation(const QString &id, const QString &scenario_uuid,
                                 QString *error);
 
+    // How much water of the storm passes each cell, and a rough estimate of how
+    // fast it flows there; see docs/STORM_FLOW.md. Calculated on request and
+    // kept with the scenario; GET methods never calculate.
+    QJsonObject startStormFlow(const QString &id, const QString &scenario_uuid, QString *error);
+    QJsonObject stormFlowStatus(const QString &id, const QString &scenario_uuid, QString *error) const;
+    bool cancelStormFlow(const QString &id, const QString &scenario_uuid, QString *error);
+    enum class FlowLayer { Volume, Speed };
+    // Little-endian float32. With stride > 1 the largest value of each block.
+    QByteArray stormFlowWindow(const QString &id, const QString &scenario_uuid, FlowLayer layer,
+                               int x, int y, int width, int height,
+                               QString *error, int stride = 1) const;
+
     // Independent, opt-in dynamic reservoir simulations with EXPLICIT hydraulic
     // curves, controls and timed inflows. Results never modify scenario caches.
     QJsonObject startCoupledSimulation(const QString &id, const QJsonObject &request,
@@ -306,6 +322,7 @@ private:
     };
     struct RedistributionTask;
     struct InundationTask;
+    struct FlowTask;
     struct CoupledTask
     {
         QString id;
@@ -337,6 +354,7 @@ private:
     QJsonObject rainfallTaskJson(const QSharedPointer<RainfallTask> &task) const;
     void runCoupledTask(const QSharedPointer<CoupledTask> &task);
     void runInundationTask(const QSharedPointer<InundationTask> &task);
+    void runFlowTask(const QSharedPointer<FlowTask> &task);
     void runRedistributionTask(const QSharedPointer<RedistributionTask> &task);
     QJsonObject rainfallRedistributionImpl(const QString &id, const QString &scenario_uuid,
                                            int offset, int limit, bool allow_calculation,
@@ -443,6 +461,7 @@ private:
     mutable QMutex redistribution_tasks_mutex;
     QHash<QString, QSharedPointer<RedistributionTask>> redistribution_tasks;
     QHash<QString, QSharedPointer<InundationTask>> inundation_tasks;
+    QHash<QString, QSharedPointer<FlowTask>> flow_tasks;
     QThreadPool redistribution_workers;
     mutable QMutex coupled_tasks_mutex;
     QHash<QString, QSharedPointer<CoupledTask>> coupled_tasks;

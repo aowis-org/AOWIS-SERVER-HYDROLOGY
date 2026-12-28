@@ -62,6 +62,8 @@ add_library(aowis-hydrology-core STATIC
     src/core/travel_time_inflows.cpp
     src/core/redistribution_archive.cpp
     src/core/inundation.cpp
+    src/core/storm_flow.cpp
+    src/core/waterways.cpp
     include/aowis/hydrology/rainfall.h
     include/aowis/hydrology/redistribution.h
     include/aowis/hydrology/spill_geometry.h
@@ -71,6 +73,8 @@ add_library(aowis-hydrology-core STATIC
     include/aowis/hydrology/travel_time_inflows.h
     include/aowis/hydrology/redistribution_archive.h
     include/aowis/hydrology/inundation.h
+    include/aowis/hydrology/storm_flow.h
+    include/aowis/hydrology/waterways.h
     include/aowis/hydrology/depression_archive.h
     include/aowis/hydrology/depression_hierarchy.h
     include/aowis/hydrology/geometry.h
@@ -361,6 +365,16 @@ if(BUILD_TESTING)
     target_link_libraries(aowis-hydrology-inundation-test PRIVATE AOWIS::Hydrology)
     add_test(NAME aowis-hydrology-inundation COMMAND aowis-hydrology-inundation-test)
     set_tests_properties(aowis-hydrology-inundation PROPERTIES LABELS "hydrology;aowis")
+
+    add_executable(aowis-hydrology-storm-flow-test tests/test_storm_flow.cpp)
+    target_link_libraries(aowis-hydrology-storm-flow-test PRIVATE AOWIS::Hydrology)
+    add_test(NAME aowis-hydrology-storm-flow COMMAND aowis-hydrology-storm-flow-test)
+    set_tests_properties(aowis-hydrology-storm-flow PROPERTIES LABELS "hydrology;aowis")
+
+    add_executable(aowis-hydrology-waterways-test tests/test_waterways.cpp)
+    target_link_libraries(aowis-hydrology-waterways-test PRIVATE AOWIS::Hydrology)
+    add_test(NAME aowis-hydrology-waterways COMMAND aowis-hydrology-waterways-test)
+    set_tests_properties(aowis-hydrology-waterways PROPERTIES LABELS "hydrology;aowis")
 
     if(AOWIS_HYDROLOGY_WITH_GDAL)
         add_executable(aowis-hydrology-geotiff-test tests/test_geotiff.cpp)

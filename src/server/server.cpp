@@ -198,6 +198,8 @@ void Server::setupRoutes()
             {QStringLiteral("saved_storms"), true},
             {QStringLiteral("storm_estimates"), true},
             {QStringLiteral("catchment_outlines"), true},
+            {QStringLiteral("storm_flow"), true},
+            {QStringLiteral("waterways"), true},
             {QStringLiteral("authentication_required"), !this->config.api_key.isEmpty()},
             {QStringLiteral("terrain_jobs"), this->service.terrainJobCapacity()},
             {QStringLiteral("map_requests_per_analysis"), this->config.source.max_concurrent_requests}});
@@ -558,6 +560,31 @@ void Server::setupRoutes()
         return jsonResponse(feature_collection);
     });
 
+    this->http.route("/v1/jobs/<arg>/waterways", HttpRequest::Method::Get,
+                     [this](const QString &id, const HttpRequest &request)
+    {
+        const QUrlQuery query(request.url());
+        bool valid = true;
+        const auto number = [&query, &valid](const char *name)
+        {
+            bool good = false;
+            const double value = query.queryItemValue(QLatin1String(name)).toDouble(&good);
+            valid = valid && good && std::isfinite(value);
+            return value;
+        };
+        WaterwayRequest wanted;
+        wanted.window = {number("west"), number("south"), number("east"), number("north")};
+        wanted.minimum_area_m2 = number("min_upstream_area_km2") * 1.0e6;
+        wanted.tolerance_m = number("tolerance_m");
+        if (!valid)
+            return errorResponse(QStringLiteral("Invalid waterway request"), Status::BadRequest);
+        QString error;
+        const QJsonObject result = this->service.waterways(id, wanted, &error);
+        if (!error.isEmpty())
+            return errorResponse(error, statusForError(error, Status::InternalServerError));
+        return jsonResponse(result);
+    });
+
     this->http.route("/v1/jobs/<arg>/watershed", HttpRequest::Method::Get,
                      [this](const QString &id, const HttpRequest &request)
     {
@@ -831,6 +858,64 @@ void Server::setupRoutes()
             return errorResponse(error, statusForError(error, Status::InternalServerError));
         return HttpResponse(QByteArrayLiteral("application/vnd.aowis.raster-f32le"), result);
     });
+
+    // Water volume and estimated speed: POST queues the calculation, GET follows it.
+    this->http.route("/v1/jobs/<arg>/rainfall-scenarios/<arg>/flow", HttpRequest::Method::Post,
+                     [this](const QString &id, const QString &scenario_id)
+    {
+        QString error;
+        const QJsonObject result = this->service.startStormFlow(id, scenario_id, &error);
+        if (!error.isEmpty())
+            return errorResponse(error, statusForError(error, Status::InternalServerError));
+        return jsonResponse(result, result.value(QStringLiteral("state")) == QStringLiteral("completed")
+            ? Status::Ok : Status::Accepted);
+    });
+
+    this->http.route("/v1/jobs/<arg>/rainfall-scenarios/<arg>/flow", HttpRequest::Method::Get,
+                     [this](const QString &id, const QString &scenario_id)
+    {
+        QString error;
+        const QJsonObject result = this->service.stormFlowStatus(id, scenario_id, &error);
+        if (!error.isEmpty())
+            return errorResponse(error, statusForError(error, Status::InternalServerError));
+        return jsonResponse(result);
+    });
+
+    this->http.route("/v1/jobs/<arg>/rainfall-scenarios/<arg>/flow", HttpRequest::Method::Delete,
+                     [this](const QString &id, const QString &scenario_id)
+    {
+        QString error;
+        if (!this->service.cancelStormFlow(id, scenario_id, &error))
+            return errorResponse(error, statusForError(error, Status::Conflict));
+        return jsonResponse(QJsonObject{{QStringLiteral("state"), QStringLiteral("canceled")}},
+                            Status::Accepted);
+    });
+
+    const auto flow_window = [this](AnalysisService::FlowLayer layer)
+    {
+        return [this, layer](const QString &id, const QString &scenario_id, const HttpRequest &request)
+        {
+            const QUrlQuery query(request.url());
+            int x = 0, y = 0, width = 0, height = 0, stride = 1;
+            if (!readInt(query, QStringLiteral("x"), &x) ||
+                !readInt(query, QStringLiteral("y"), &y) ||
+                !readInt(query, QStringLiteral("width"), &width) ||
+                !readInt(query, QStringLiteral("height"), &height) ||
+                (query.hasQueryItem(QStringLiteral("stride")) &&
+                 !readInt(query, QStringLiteral("stride"), &stride)))
+                return errorResponse(QStringLiteral("Invalid storm flow raster window"), Status::BadRequest);
+            QString error;
+            const QByteArray result = this->service.stormFlowWindow(id, scenario_id,
+                layer, x, y, width, height, &error, stride);
+            if (!error.isEmpty())
+                return errorResponse(error, statusForError(error, Status::InternalServerError));
+            return HttpResponse(QByteArrayLiteral("application/vnd.aowis.raster-f32le"), result);
+        };
+    };
+    this->http.route("/v1/jobs/<arg>/rainfall-scenarios/<arg>/flow/volume", HttpRequest::Method::Get,
+                     flow_window(AnalysisService::FlowLayer::Volume));
+    this->http.route("/v1/jobs/<arg>/rainfall-scenarios/<arg>/flow/speed", HttpRequest::Method::Get,
+                     flow_window(AnalysisService::FlowLayer::Speed));
 
     // Experimental time-dependent lumped-reservoir simulation. Inputs include
     // explicit stage-storage and calibrated controls. POST queues work; GET

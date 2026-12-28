@@ -261,6 +261,8 @@ class RegionalStormTests(unittest.TestCase):
                    f"x=0&y=0&width={columns}&height={rows}&stride=65")
         self.assertNotEqual(status, 200)
 
+        self.check_flow(storm, job)
+
         # A coarser grid is another terrain; the finer result stays until then.
         changed = self.json(200, "PATCH", path, {"grid_coarsening": 3, "depth_mm": 50})
         self.assertEqual((changed["state"], changed["grid_coarsening"]), ("outdated", 3))
@@ -273,6 +275,65 @@ class RegionalStormTests(unittest.TestCase):
         for bad in (0, 65, 1.5, "2"):
             self.json(400, "PATCH", path, {"grid_coarsening": bad})
         self.json(400, "PATCH", path, {"grid_mode": "requested", "grid_coarsening": 2})
+
+    def check_flow(self, storm, job):
+        """Volume and speed are calculated on request; waterways need no storm."""
+        status = self.json(200, "GET", "/status")
+        self.assertTrue(status["storm_flow"] and status["waterways"])
+        columns, rows = job["columns"], job["rows"]
+        window = {"x": 0, "y": 0, "width": columns, "height": rows}
+        base = f"/v1/jobs/{storm['result']['job_id']}"
+        flow = f"{base}/rainfall-scenarios/{storm['result']['scenario_id']}/flow"
+        self.assertEqual(self.json(200, "GET", flow)["state"], "not_started")
+        query = f"?x=0&y=0&width={columns}&height={rows}"
+        self.json(409, "GET", flow + "/volume" + query)
+        self.json(409, "DELETE", flow)
+        self.json(202, "POST", flow)
+        deadline = time.monotonic() + 30
+        while (state := self.json(200, "GET", flow))["state"] in ("queued", "running"):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assertEqual(state["state"], "completed", state)
+        self.assertEqual(self.json(200, "POST", flow)["state"], "completed")
+
+        volume_path = "rainfall-scenarios/{scenario}/flow/volume"
+        volume = self.floats(self.raster(storm, volume_path, **window))
+        speed = self.floats(self.raster(storm, "rainfall-scenarios/{scenario}/flow/speed", **window))
+        self.assertEqual(len(volume), columns * rows)
+        self.assertAlmostEqual(max(volume) / state["maximum_volume_m3"], 1, delta=1e-5)
+        self.assertAlmostEqual(max(speed), state["maximum_speed_m_s"], places=5)
+        # Everything that leaves the terrain is all the runoff there is.
+        runoff = struct.unpack(f"<{columns * rows}d",
+                               self.raster(storm, "rainfall-scenarios/{scenario}/runoff", **window))
+        downstream = struct.unpack(f"<{columns * rows}q", self.raster(storm, "raster/downstream", **window))
+        leaving = sum(value for value, target in zip(volume, downstream) if target < 0)
+        self.assertAlmostEqual(leaving / sum(runoff), 1, delta=1e-4)
+        across = (columns + 6) // 7
+        overview = self.floats(self.raster(storm, volume_path, **window, stride=7))
+        self.assertEqual(overview[1], max(volume[y * columns + x] for y in range(7) for x in range(7, 14)))
+        self.assertEqual(len(overview), across * ((rows + 6) // 7))
+        self.json(404, "GET", flow + "/depth" + query)
+        self.json(400, "GET", flow + "/speed?x=0&y=0&width=600&height=1")
+
+        south = job["north"] - rows * job["step_lat_deg"]
+        east = job["west"] + columns * job["step_lon_deg"]
+        view = f"west={job['west']}&south={south}&east={east}&north={job['north']}"
+        ways = self.json(200, "GET", f"{base}/waterways?{view}&min_upstream_area_km2=0.1&tolerance_m=10")
+        self.assertEqual(ways["min_upstream_area_km2"], 0.1)
+        self.assertTrue(ways["lines"])
+        for line in ways["lines"]:
+            self.assertGreaterEqual(len(line), 2)
+            areas = [area for _longitude, _latitude, area in line]
+            self.assertEqual(areas, sorted(areas))
+            self.assertGreaterEqual(areas[0], 0.0999)
+            for longitude, latitude, _area in line:
+                self.assertTrue(job["west"] <= longitude <= east and
+                                south <= latitude <= job["north"])
+        fewer = self.json(200, "GET", f"{base}/waterways?{view}&min_upstream_area_km2=2&tolerance_m=10")
+        self.assertLess(len(fewer["lines"]), len(ways["lines"]))
+        self.json(400, "GET", f"{base}/waterways?{view}&min_upstream_area_km2=nan&tolerance_m=10")
+        self.json(400, "GET", f"{base}/waterways?{view}&min_upstream_area_km2=0&tolerance_m=10")
+        self.json(400, "GET", f"{base}/waterways?{view}")
 
     def calculate(self, path):
         """The finished storm and the number of requests it took."""

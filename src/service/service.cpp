@@ -4,6 +4,7 @@
 #include <aowis/hydrology/redistribution.h>
 #include <aowis/hydrology/redistribution_archive.h>
 #include <aowis/hydrology/spatial_queries.h>
+#include <aowis/hydrology/storm_flow.h>
 
 #include "calculation_estimate.h"
 #include "scenario_pin.h"
@@ -132,6 +133,15 @@ struct AnalysisService::RainfallTask
 struct AnalysisService::InundationTask
 {
     QString id;
+    QString analysis_id;
+    QString scenario_id;
+    QString state = QStringLiteral("queued");
+    QString error;
+    std::atomic<bool> cancelled {false};
+};
+
+struct AnalysisService::FlowTask
+{
     QString analysis_id;
     QString scenario_id;
     QString state = QStringLiteral("queued");
@@ -1021,6 +1031,8 @@ AnalysisService::~AnalysisService()
             task->cancelled.store(true);
         for (const QSharedPointer<InundationTask> &task :
              std::as_const(this->inundation_tasks))
+            task->cancelled.store(true);
+        for (const QSharedPointer<FlowTask> &task : std::as_const(this->flow_tasks))
             task->cancelled.store(true);
     }
     {
@@ -2532,6 +2544,46 @@ QJsonObject AnalysisService::watershedBoundary(const QString &id, int x, int y,
     }
 }
 
+QJsonObject AnalysisService::waterways(const QString &id, const WaterwayRequest &request,
+                                       QString *error) const
+{
+    if (error != nullptr) error->clear();
+    const QSharedPointer<Job> item = completedJob(id, error);
+    if (!item) return {};
+    try
+    {
+        const HeavyQuerySlot slot(this->heavy_query_slots, nullptr);
+        if (!slot.acquired()) throw std::runtime_error(HeavyQueryBusy.toStdString());
+        const StoredFlowGraph graph(item->grid, jobDirectory(id));
+        const Waterways found = extractWaterways(item->grid.geometry, item->grid.columns,
+            item->grid.rows, graph.downstream(), graph.upstreamArea(), request, &this->stopping);
+        // About a decimetre, and four digits of the area.
+        const auto degrees = [](double value) { return std::round(value * 1.0e6) / 1.0e6; };
+        const auto square_kilometres = [](double square_metres)
+        {
+            const double value = square_metres / 1.0e6;
+            const double digits = std::pow(10.0, 3.0 - std::floor(std::log10(value)));
+            return std::round(value * digits) / digits;
+        };
+        QJsonArray lines;
+        for (const Waterway &line : found.lines)
+        {
+            QJsonArray points;
+            for (const WaterwayPoint &point : line)
+                points.append(QJsonArray{degrees(point.position.x), degrees(point.position.y),
+                                         square_kilometres(point.upstream_area_m2)});
+            lines.append(points);
+        }
+        return QJsonObject{{QStringLiteral("min_upstream_area_km2"), found.minimum_area_m2 / 1.0e6},
+                           {QStringLiteral("lines"), lines}};
+    }
+    catch (const std::exception &ex)
+    {
+        if (error != nullptr) *error = QString::fromUtf8(ex.what());
+        return {};
+    }
+}
+
 QJsonObject AnalysisService::affectedNetwork(const QString &id,
                                               const QJsonObject &request,
                                               QString *error) const
@@ -2861,6 +2913,8 @@ void AnalysisService::retireScenario(const QString &id, const QString &scenario_
     if (const QSharedPointer<RedistributionTask> task = this->redistribution_tasks.take(key))
         task->cancelled.store(true);
     if (const QSharedPointer<InundationTask> task = this->inundation_tasks.take(key))
+        task->cancelled.store(true);
+    if (const QSharedPointer<FlowTask> task = this->flow_tasks.take(key))
         task->cancelled.store(true);
 }
 
@@ -4534,6 +4588,262 @@ QByteArray AnalysisService::staticInundationDepthWindow(
                 row.constData() + qsizetype(x) * 4, std::size_t(take));
         }
         return output;
+    }
+    catch (const std::exception &ex)
+    {
+        if (error != nullptr) *error = QString::fromUtf8(ex.what());
+        return {};
+    }
+}
+
+// --- Storm flow ---------------------------------------------------------------------
+
+namespace
+{
+const QString FlowManifest = QStringLiteral("flow-v1.json");
+const QString FlowSchema = QStringLiteral("aowis-storm-flow-v1");
+
+QString flowFile(AnalysisService::FlowLayer layer)
+{
+    return layer == AnalysisService::FlowLayer::Volume ? QStringLiteral("flow-volume-v1.f32")
+                                                       : QStringLiteral("flow-speed-v1.f32");
+}
+
+QString flowDigestField(AnalysisService::FlowLayer layer)
+{
+    return layer == AnalysisService::FlowLayer::Volume ? QStringLiteral("volume_sha256")
+                                                       : QStringLiteral("speed_sha256");
+}
+
+// Empty unless the result is complete. Terrain and scenario never change, so
+// their files need no check here.
+QJsonObject finishedFlow(const QString &scenario_folder, const ElevationGrid &grid)
+{
+    const QDir folder(scenario_folder);
+    QFile file(folder.filePath(FlowManifest));
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const QJsonObject manifest = QJsonDocument::fromJson(file.readAll()).object();
+    if (manifest.value(QStringLiteral("schema")).toString() != FlowSchema) return {};
+    for (const AnalysisService::FlowLayer layer : {AnalysisService::FlowLayer::Volume,
+                                                   AnalysisService::FlowLayer::Speed})
+        if (manifest.value(flowDigestField(layer)).toString().size() != 64 ||
+            QFileInfo(folder.filePath(flowFile(layer))).size() !=
+                qint64(std::uint64_t(grid.columns) * grid.rows * 4))
+            return {};
+    return manifest;
+}
+
+QJsonObject flowJson(const QString &state, const QString &error, const QJsonObject &manifest)
+{
+    QJsonObject json{{QStringLiteral("state"), state}, {QStringLiteral("error"), error}};
+    for (const QString &field : {QStringLiteral("maximum_volume_m3"), QStringLiteral("maximum_speed_m_s"),
+                                 QStringLiteral("stream_area_m2")})
+        if (manifest.contains(field)) json.insert(field, manifest.value(field));
+    return json;
+}
+
+void calculateFlowFiles(const QString &job_folder, const QString &scenario_folder,
+                        const ElevationGrid &grid, double duration_seconds,
+                        const std::atomic<bool> *cancel_requested)
+{
+    const std::uint64_t cells = std::uint64_t(grid.columns) * grid.rows;
+    const QDir folder(scenario_folder);
+    const StoredFlowGraph graph(grid, job_folder);
+    const MappedRaster heights(QDir(job_folder).filePath(QStringLiteral("conditioned.f32")), cells * 4,
+                               "Missing or incomplete stored flow graph");
+    const MappedRaster runoff(folder.filePath(QStringLiteral("runoff.f64")), cells * 8,
+                              "Incomplete rainfall scenario runoff raster");
+    StormFlowInput input;
+    input.geometry = grid.geometry;
+    input.columns = grid.columns;
+    input.rows = grid.rows;
+    input.downstream = graph.downstream();
+    input.upstream_area_m2 = graph.upstreamArea();
+    input.conditioned_elevation_m = [base = heights.bytes()](std::uint64_t cell)
+    {
+        return std::bit_cast<float>(qFromLittleEndian<quint32>(base + cell * 4));
+    };
+    input.runoff_m3 = [base = runoff.bytes()](std::uint64_t cell)
+    {
+        return std::bit_cast<double>(qFromLittleEndian<quint64>(base + cell * 8));
+    };
+    input.duration_seconds = duration_seconds;
+    const StormFlow flow = calculateStormFlow(input, cancel_requested);
+
+    using Layer = AnalysisService::FlowLayer;
+    std::future<QString> speed = std::async(std::launch::async, [&]()
+    {
+        return writeRaster(folder.filePath(flowFile(Layer::Speed)), flow.speed_m_s, cancel_requested);
+    });
+    const QString volume_digest = writeRaster<float>(folder.filePath(flowFile(Layer::Volume)), cells,
+        [&flow](std::uint64_t cell) { return float(flow.volume_m3[std::size_t(cell)]); }, cancel_requested);
+    const QString speed_digest = speed.get();
+    const QByteArray manifest = QJsonDocument(QJsonObject{
+        {QStringLiteral("schema"), FlowSchema},
+        {flowDigestField(Layer::Volume), volume_digest},
+        {flowDigestField(Layer::Speed), speed_digest},
+        {QStringLiteral("maximum_volume_m3"), *std::max_element(flow.volume_m3.begin(), flow.volume_m3.end())},
+        {QStringLiteral("maximum_speed_m_s"),
+         double(*std::max_element(flow.speed_m_s.begin(), flow.speed_m_s.end()))},
+        {QStringLiteral("stream_area_m2"), flow.stream_area_m2}
+    }).toJson(QJsonDocument::Compact);
+    // Written last: it marks the result as complete.
+    QSaveFile file(folder.filePath(FlowManifest));
+    if (!file.open(QIODevice::WriteOnly) || file.write(manifest) != manifest.size() || !file.commit())
+        throw std::runtime_error("Cannot save storm flow");
+}
+} // namespace
+
+QJsonObject AnalysisService::stormFlowStatus(const QString &id, const QString &scenario_uuid,
+                                             QString *error) const
+{
+    if (error != nullptr) error->clear();
+    const QSharedPointer<Job> item = completedJob(id, error);
+    if (!item) return {};
+    try
+    {
+        const ScenarioPin pin(*this, id, scenario_uuid);
+        (void)loadRainfallManifest(scenarioDirectory(id, QString()), scenario_uuid);
+        // Before the files: a task ends after it has written them.
+        QSharedPointer<FlowTask> task;
+        QString state = QStringLiteral("not_started");
+        QString problem;
+        {
+            QMutexLocker locker(&this->redistribution_tasks_mutex);
+            task = this->flow_tasks.value(scenarioKey(id, scenario_uuid));
+            if (task)
+            {
+                state = task->state;
+                problem = task->error;
+            }
+        }
+        const QJsonObject manifest = finishedFlow(scenarioDirectory(id, scenario_uuid), item->grid);
+        if (!manifest.isEmpty()) return flowJson(QStringLiteral("completed"), QString(), manifest);
+        return flowJson(state == QStringLiteral("completed") ? QStringLiteral("not_started") : state,
+                        problem, {});
+    }
+    catch (const std::exception &ex)
+    {
+        if (error != nullptr) *error = QString::fromUtf8(ex.what());
+        return {};
+    }
+}
+
+QJsonObject AnalysisService::startStormFlow(const QString &id, const QString &scenario_uuid,
+                                            QString *error)
+{
+    const QJsonObject current = stormFlowStatus(id, scenario_uuid, error);
+    if (current.isEmpty() || current.value(QStringLiteral("state")) == QStringLiteral("completed"))
+        return current;
+    const auto active = [](const QSharedPointer<FlowTask> &task)
+    {
+        return task->state == QStringLiteral("queued") || task->state == QStringLiteral("running");
+    };
+    const QString key = scenarioKey(id, scenario_uuid);
+    QSharedPointer<FlowTask> task;
+    {
+        QMutexLocker locker(&this->redistribution_tasks_mutex);
+        const QSharedPointer<FlowTask> existing = this->flow_tasks.value(key);
+        if (existing && active(existing)) return flowJson(existing->state, QString(), {});
+        if (std::count_if(this->flow_tasks.cbegin(), this->flow_tasks.cend(), active) >= 8)
+        {
+            if (error != nullptr) *error = QStringLiteral("Storm flow queue full (8 active/queued tasks)");
+            return {};
+        }
+        task = QSharedPointer<FlowTask>::create();
+        task->analysis_id = id;
+        task->scenario_id = scenario_uuid;
+        this->flow_tasks.insert(key, task);
+    }
+    // In turn with the other stages that need whole grids in memory.
+    this->redistribution_workers.start([this, task]() { runFlowTask(task); });
+    return flowJson(QStringLiteral("queued"), QString(), {});
+}
+
+void AnalysisService::runFlowTask(const QSharedPointer<FlowTask> &task)
+{
+    {
+        QMutexLocker locker(&this->redistribution_tasks_mutex);
+        if (!task->cancelled.load()) task->state = QStringLiteral("running");
+    }
+    QString problem;
+    try
+    {
+        checkStopped(&task->cancelled);
+        const QSharedPointer<Job> item = completedJob(task->analysis_id, &problem);
+        if (!item) throw std::runtime_error(problem.toStdString());
+        const ScenarioPin pin(*this, task->analysis_id, task->scenario_id);
+        const QString folder = scenarioDirectory(task->analysis_id, task->scenario_id);
+        // Requested again just when it had been finished.
+        if (finishedFlow(folder, item->grid).isEmpty())
+        {
+            const double cells = double(item->grid.columns) * item->grid.rows;
+            const double free_memory = freeMemoryBytes();
+            if (free_memory > 0.0 && cells * StormFlowMemoryBytesPerCell > free_memory)
+                throw std::runtime_error(QStringLiteral(
+                    "Not enough memory for the storm flow: it needs about %1 GB, but only %2 GB are free")
+                    .arg(cells * StormFlowMemoryBytesPerCell / 1.0e9, 0, 'f', 1)
+                    .arg(free_memory / 1.0e9, 0, 'f', 1).toStdString());
+            const QJsonObject scenario = loadRainfallManifest(
+                scenarioDirectory(task->analysis_id, QString()), task->scenario_id);
+            calculateFlowFiles(jobDirectory(task->analysis_id), folder, item->grid,
+                scenario.value(QStringLiteral("duration_seconds")).toDouble(), &task->cancelled);
+        }
+    }
+    catch (const std::exception &ex) { problem = QString::fromUtf8(ex.what()); }
+    QMutexLocker locker(&this->redistribution_tasks_mutex);
+    task->state = task->cancelled.load() ? QStringLiteral("canceled")
+        : problem.isEmpty() ? QStringLiteral("completed") : QStringLiteral("failed");
+    if (task->state == QStringLiteral("failed")) task->error = problem;
+}
+
+bool AnalysisService::cancelStormFlow(const QString &id, const QString &scenario_uuid, QString *error)
+{
+    if (error != nullptr) error->clear();
+    QMutexLocker locker(&this->redistribution_tasks_mutex);
+    const QSharedPointer<FlowTask> task = this->flow_tasks.value(scenarioKey(id, scenario_uuid));
+    if (!task || (task->state != QStringLiteral("queued") && task->state != QStringLiteral("running")))
+    {
+        if (error != nullptr) *error = QStringLiteral("No active storm flow task");
+        return false;
+    }
+    task->cancelled.store(true);
+    // Another request starts a new task at once.
+    task->state = QStringLiteral("canceled");
+    return true;
+}
+
+QByteArray AnalysisService::stormFlowWindow(const QString &id, const QString &scenario_uuid,
+    FlowLayer layer, int x, int y, int width, int height, QString *error, int stride) const
+{
+    if (error != nullptr) error->clear();
+    const QSharedPointer<Job> item = completedJob(id, error);
+    if (!item) return {};
+    if (x < 0 || y < 0 || width <= 0 || height <= 0 || !validStride(stride) ||
+        blockCount(width, stride) > 512 || blockCount(height, stride) > 512 ||
+        std::uint64_t(x) + width > item->grid.columns ||
+        std::uint64_t(y) + height > item->grid.rows)
+    {
+        if (error != nullptr) *error = QStringLiteral("Invalid storm flow raster window");
+        return {};
+    }
+    try
+    {
+        const ScenarioPin pin(*this, id, scenario_uuid);
+        const QDir folder(scenarioDirectory(id, scenario_uuid));
+        const QJsonObject manifest = finishedFlow(folder.path(), item->grid);
+        if (manifest.isEmpty()) throw std::runtime_error("Storm flow not ready; request it first");
+        const QString path = folder.filePath(flowFile(layer));
+        // Read in full only once per server run.
+        if (!hasDigest(path, manifest.value(flowDigestField(layer)).toString(), &this->stopping))
+        {
+            QFile::remove(folder.filePath(FlowManifest));
+            throw std::runtime_error("Corrupt storm flow file; request it again");
+        }
+        if (stride > 1)
+            return readOverview(path, item->grid.columns, item->grid.rows,
+                                x, y, width, height, 4, stride, true);
+        return readRectangle(path, item->grid.columns, x, y, width, height, 4);
     }
     catch (const std::exception &ex)
     {

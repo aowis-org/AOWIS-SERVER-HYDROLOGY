@@ -24,6 +24,8 @@ run SWMM.
 | Saved storms: named rainfall settings with their latest result | C++ service, HTTP | One request runs the whole static calculation; results stay viewable without recalculating |
 | Static fill–spill–merge-style redistribution | C++ core, service, HTTP | Volume allocation, basin storage and domain outflow, **not a dynamic flood model** |
 | Static ponded-depth raster | C++ core, service, HTTP | Conditional standing-water estimate; some partial merges cannot produce a valid raster |
+| Waterways with flow direction, storm water volume per cell | C++ core, service, HTTP | Terrain-derived direction; event-total volume without ponds or losses |
+| Estimated flow speed in streams | C++ core, service, HTTP | **Rough estimate** with assumed width and roughness; off by a factor of two is normal |
 | Spill-contact geometry, alternative sibling allocations, calibrated hydraulic ratings | C++ core | Explicit diagnostics and optional physical laws; no control geometry is inferred from terrain alone |
 | Coupled reservoir routing and external outlets | C++ core | Experimental time-stepped transfer between explicitly characterized reservoirs |
 | Coupled-simulation jobs and scenario-derived forcing | C++ core, service, HTTP | Experimental simulation with user-provided curves, controls and time profiles |
@@ -51,6 +53,7 @@ uncalibrated hydraulic controls. See [Product scope and open questions](docs/ROA
 [Asynchronous redistribution](docs/ASYNCHRONOUS_REDISTRIBUTION.md),
 [Cache format and lifecycle](docs/REDISTRIBUTION_CACHE.md),
 [Static inundation model](docs/STATIC_INUNDATION.md),
+[Storm flow and waterways](docs/STORM_FLOW.md),
 [Inundation service](docs/INUNDATION_SERVICE.md),
 [Sibling allocation sensitivity](docs/SIBLING_ALLOCATION_SENSITIVITY.md),
 [Capacity-weighted sibling allocation](docs/CAPACITY_WEIGHTED_SIBLING_ALLOCATION.md).
@@ -385,6 +388,8 @@ Useful GET/POST endpoints after job completion:
 | Non-blocking scenario calculation | `POST /rainfall-scenario-tasks`, `GET /rainfall-scenario-tasks/{task-id}`, `DELETE /rainfall-scenario-tasks/{task-id}` |
 | Static redistribution | `POST /rainfall-scenarios/{id}/redistribution`, `GET .../redistribution/status`, `GET .../redistribution?offset=0&limit=50`, `DELETE .../redistribution` |
 | Static inundation | `POST /rainfall-scenarios/{id}/inundation`, `GET .../inundation/status`, `GET .../inundation/depth?...`, `DELETE .../inundation` |
+| Storm flow | `POST /rainfall-scenarios/{id}/flow`, `GET .../flow`, `GET .../flow/volume?...`, `GET .../flow/speed?...`, `DELETE .../flow` |
+| Waterways for drawing | `GET /waterways?west=...&south=...&east=...&north=...&min_upstream_area_km2=2&tolerance_m=20` |
 | Coupled simulation | `POST /coupled-simulations`, `GET /coupled-simulations/{id}`, `GET /coupled-simulations/{id}/snapshots?...`, `DELETE /coupled-simulations/{id}` |
 
 Catchment requests traverse the immutable memory-mapped downstream raster;
