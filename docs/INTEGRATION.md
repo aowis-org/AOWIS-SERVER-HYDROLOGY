@@ -189,7 +189,9 @@ result formats.
   dry-run-first offline retention tool (`tools/prune_hydrology_analyses.py`)
   can delete terminal analysis folders older than a chosen threshold only
   after the server has been stopped. This also removes dependent scenario
-  artifacts; no automatic retention deletion occurs.
+  artifacts; no automatic retention deletion occurs. The exception are analyses
+  of [saved storms](SAVED_STORMS.md), which are deleted with their last storm.
+  Their files stay until running reads and tasks have released them.
 - `AnalysisService::terrainJobCapacity()` and the `terrain_jobs` object in
   `/status` expose `queued`, `running`, `outstanding`, `limit`, `active_cells`
   and `active_cell_limit` for operations

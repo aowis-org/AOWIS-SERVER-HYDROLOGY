@@ -7,6 +7,7 @@
 #include <QUrlQuery>
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <string>
 
 namespace Aowis::Hydrology
@@ -38,6 +39,16 @@ bool readDouble(const QJsonObject &json, const QString &name, double *value)
     if (!json.value(name).isDouble()) return false;
     *value = json.value(name).toDouble();
     return std::isfinite(*value);
+}
+
+// An empty body stands for an object without fields.
+bool readObject(const HttpRequest &request, QJsonObject *object)
+{
+    if (request.body().isEmpty()) return true;
+    QJsonParseError problem;
+    const QJsonDocument document = QJsonDocument::fromJson(request.body(), &problem);
+    *object = document.object();
+    return problem.error == QJsonParseError::NoError && document.isObject();
 }
 
 ServiceConfig serviceConfig(const ServerConfig &config)
@@ -182,6 +193,7 @@ void Server::setupRoutes()
             {QStringLiteral("http_workers"), this->config.http_workers},
             {QStringLiteral("http_max_queued_requests"), this->config.http_max_queued_requests},
             {QStringLiteral("max_concurrent_heavy_queries"), this->config.max_concurrent_heavy_queries},
+            {QStringLiteral("saved_storms"), true},
             {QStringLiteral("authentication_required"), !this->config.api_key.isEmpty()},
             {QStringLiteral("terrain_jobs"), this->service.terrainJobCapacity()},
             {QStringLiteral("map_requests_per_analysis"), this->config.source.max_concurrent_requests}});
@@ -268,6 +280,93 @@ void Server::setupRoutes()
         if (!this->service.cancel(id))
             return errorResponse(QStringLiteral("Unknown job"), Status::NotFound);
         return jsonResponse(this->service.job(id), Status::Accepted);
+    });
+
+    // Saved storms; docs/SAVED_STORMS.md describes the JSON. Their results are
+    // read through the job and scenario routes below.
+    const auto storm_response = [](const QJsonObject &storm, const QString &error,
+                                   Status status = Status::Ok)
+    {
+        return error.isEmpty() ? jsonResponse(storm, status)
+                               : errorResponse(error, statusForError(error, Status::InternalServerError));
+    };
+
+    this->http.route("/v1/storms", HttpRequest::Method::Get,
+                     [this](const HttpRequest &request)
+    {
+        const QUrlQuery query(request.url());
+        std::optional<QString> project_id;
+        if (query.hasQueryItem(QStringLiteral("project_id")))
+            project_id = query.queryItemValue(QStringLiteral("project_id"), QUrl::FullyDecoded);
+        return jsonResponse(QJsonObject{{QStringLiteral("storms"), this->service.storms(project_id)}});
+    });
+
+    this->http.route("/v1/storms", HttpRequest::Method::Post,
+                     [this, storm_response](const HttpRequest &request)
+    {
+        QJsonObject body;
+        if (!readObject(request, &body))
+            return errorResponse(QStringLiteral("Invalid storm JSON"), Status::BadRequest);
+        QString error;
+        const QJsonObject storm = this->service.createStorm(body, &error);
+        return storm_response(storm, error, Status::Created);
+    });
+
+    this->http.route("/v1/storms/<arg>", HttpRequest::Method::Get,
+                     [this, storm_response](const QString &id)
+    {
+        QString error;
+        const QJsonObject storm = this->service.storm(id, &error);
+        return storm_response(storm, error);
+    });
+
+    this->http.route("/v1/storms/<arg>", HttpRequest::Method::Patch,
+                     [this, storm_response](const QString &id, const HttpRequest &request)
+    {
+        QJsonObject body;
+        if (!readObject(request, &body))
+            return errorResponse(QStringLiteral("Invalid storm JSON"), Status::BadRequest);
+        QString error;
+        const QJsonObject storm = this->service.updateStorm(id, body, &error);
+        return storm_response(storm, error);
+    });
+
+    this->http.route("/v1/storms/<arg>", HttpRequest::Method::Delete,
+                     [this, storm_response](const QString &id)
+    {
+        QString error;
+        this->service.deleteStorm(id, &error);
+        return storm_response(QJsonObject{{QStringLiteral("id"), id},
+                                          {QStringLiteral("deleted"), true}}, error);
+    });
+
+    this->http.route("/v1/storms/<arg>/duplicate", HttpRequest::Method::Post,
+                     [this, storm_response](const QString &id, const HttpRequest &request)
+    {
+        QJsonObject body;
+        if (!readObject(request, &body))
+            return errorResponse(QStringLiteral("Invalid storm JSON"), Status::BadRequest);
+        QString error;
+        const QJsonObject storm = this->service.duplicateStorm(id, body, &error);
+        return storm_response(storm, error, Status::Created);
+    });
+
+    this->http.route("/v1/storms/<arg>/calculation", HttpRequest::Method::Post,
+                     [this, storm_response](const QString &id)
+    {
+        QString error;
+        const QJsonObject storm = this->service.calculateStorm(id, &error);
+        return storm_response(storm, error, storm.value(QStringLiteral("state")) ==
+            QStringLiteral("calculating") ? Status::Accepted : Status::Ok);
+    });
+
+    this->http.route("/v1/storms/<arg>/calculation", HttpRequest::Method::Delete,
+                     [this, storm_response](const QString &id)
+    {
+        QString error;
+        if (!this->service.cancelStormCalculation(id, &error)) return storm_response({}, error);
+        const QJsonObject storm = this->service.storm(id, &error);
+        return storm_response(storm, error);
     });
 
     // UUID-addressed basin hierarchy endpoints. The same operations are

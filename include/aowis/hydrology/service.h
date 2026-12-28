@@ -15,6 +15,7 @@
 #include <QMutex>
 #include <QQueue>
 #include <QSemaphore>
+#include <QSet>
 #include <QSharedPointer>
 #include <QString>
 #include <QThreadPool>
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <optional>
 
 namespace Aowis::Hydrology
 {
@@ -226,11 +228,36 @@ public:
     bool cancelCoupledSimulation(const QString &id, const QString &simulation_id,
                                  QString *error);
 
+    // Saved storms: named rainfall settings plus their latest result. The
+    // service runs the whole calculation (terrain, rainfall, redistribution,
+    // standing water) and owns the files it produces: they are removed when no
+    // storm refers to them any more. Other analyses are never touched.
+    // Every method returning a storm returns its full JSON; see
+    // docs/SAVED_STORMS.md for the fields and states.
+    QJsonObject createStorm(const QJsonObject &request, QString *error);
+    // Without geometry; sorted by name. No project_id lists every storm.
+    QJsonArray storms(const std::optional<QString> &project_id = std::nullopt) const;
+    QJsonObject storm(const QString &storm_id, QString *error) const;
+    // Changes only the fields present in changes, also during a calculation.
+    QJsonObject updateStorm(const QString &storm_id, const QJsonObject &changes,
+                            QString *error);
+    // The copy shares the terrain and the result until it is recalculated.
+    QJsonObject duplicateStorm(const QString &storm_id, const QJsonObject &changes,
+                               QString *error);
+    bool deleteStorm(const QString &storm_id, QString *error);
+    // Queues a calculation of the current settings. Does nothing when they are
+    // already calculated or being calculated.
+    QJsonObject calculateStorm(const QString &storm_id, QString *error);
+    bool cancelStormCalculation(const QString &storm_id, QString *error);
+
     static QByteArray layerMime(const QString &layer);
 
 private:
     struct Job;
     struct RainfallTask;
+    struct Storm;
+    struct StormRun;
+    struct ScenarioPin;
     struct CatchmentTask
     {
         QString id;
@@ -273,6 +300,37 @@ private:
                                            int offset, int limit, bool allow_calculation,
                                            const std::atomic<bool> *cancel_requested,
                                            QString *error) const;
+    // Runs on the calling worker; throws on failure or cancellation.
+    void calculateStaticInundation(const QString &id, const QString &scenario_uuid,
+                                   const std::atomic<bool> *cancel_requested) const;
+    QString submitJob(const AnalysisRequest &request, const QJsonObject &storm_terrain,
+                      QString *error);
+    // Completed analyses owned by storms whose terrain request equals the given one.
+    QStringList stormTerrains(const QJsonObject &storm_terrain) const;
+    // Removes a finished storm-owned analysis. It disappears immediately; its
+    // files are deleted once the last reader or worker has let go of it.
+    void discardStormTerrain(const QString &id);
+    void retireScenario(const QString &id, const QString &scenario_uuid);
+    bool scenarioRetired(const QString &id, const QString &scenario_uuid) const;
+    QString scenarioDirectory(const QString &id, const QString &scenario_uuid) const;
+
+    void restoreStorms();
+    void stopStorms();
+    QString stormPath(const QString &storm_id) const;
+    // Methods ending in Locked require storms_mutex.
+    bool saveStormLocked(const Storm &storm) const;
+    QJsonObject stormJsonLocked(const Storm &storm, bool summary = false) const;
+    bool resultUsableLocked(const Storm &storm) const;
+    bool terrainReferencedLocked(const QString &id) const;
+    QSet<QString> referencedScenariosLocked(const QString &id) const;
+    void releaseTerrainLocked(const QString &id);
+    void releaseScenarioLocked(const QString &id, const QString &scenario_uuid);
+    void runStorm(const QSharedPointer<StormRun> &run);
+    void prepareStormTerrain(const QSharedPointer<StormRun> &run);
+    void setStormStage(const QSharedPointer<StormRun> &run, const QString &stage);
+    void finishStorm(const QSharedPointer<StormRun> &run, const QJsonObject &result,
+                     const QString &failure);
+
     QSharedPointer<Job> findJob(const QString &id) const;
     // Completed AND integrity-verified job, or null with an error message.
     QSharedPointer<Job> completedJob(const QString &id, QString *error) const;
@@ -343,6 +401,16 @@ private:
     // Protected by jobs_mutex. Reserve a slot before touching the filesystem
     // to make admission atomic even with concurrent library API callers.
     int terrain_admission_reservations = 0;
+    // Users of each scenario directory, and scenarios removed in this process.
+    // Both are keyed by scenarioKey(): job and scenario UUID.
+    mutable QMutex scenario_pins_mutex;
+    mutable QHash<QString, int> scenario_pins;
+    mutable QSet<QString> retired_scenarios;
+    // Taken before any other mutex of the service, never while holding one.
+    mutable QMutex storms_mutex;
+    QHash<QString, QSharedPointer<Storm>> storm_map;
+    QSharedPointer<StormRun> active_storm_run;
+    QThreadPool storm_workers; // one calculation at a time
     QThreadPool workers;
 };
 

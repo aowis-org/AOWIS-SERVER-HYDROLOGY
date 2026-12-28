@@ -5,6 +5,7 @@
 #include <aowis/hydrology/temporal_inflows.h>
 #include <aowis/hydrology/travel_time_inflows.h>
 
+#include "scenario_pin.h"
 #include "service_limits.h"
 
 #include <QCryptographicHash>
@@ -704,7 +705,10 @@ QJsonObject AnalysisService::startCoupledSimulation(const QString &id,
         if (error != nullptr) *error = QStringLiteral("Unknown or incomplete job");
         return {};
     }
-    if (!completedJob(id, error)) return {}; // restored artifacts still being verified
+    // Also refuses restored artifacts that are still being verified. Holding the
+    // job until the worker is done keeps its files from being deleted meanwhile.
+    const QSharedPointer<Job> pinned_job = completedJob(id, error);
+    if (!pinned_job) return {};
     try
     {
         const QByteArray request_bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
@@ -772,7 +776,7 @@ QJsonObject AnalysisService::startCoupledSimulation(const QString &id,
             this->coupled_task_order.removeAll(id + QLatin1Char('/') + task->id);
             throw;
         }
-        this->coupled_workers.start([this, task]() { runCoupledTask(task); });
+        this->coupled_workers.start([this, task, pinned_job]() { runCoupledTask(task); });
         return coupledSimulationStatus(id, task->id, error);
     }
     catch (const std::exception &ex)
@@ -811,6 +815,8 @@ void AnalysisService::runCoupledTask(const QSharedPointer<CoupledTask> &task)
         QJsonObject forcing_provenance;
         if (task->request.contains(QStringLiteral("scenario_forcing")))
         {
+            const ScenarioPin pin(*this, task->analysis_id,
+                                  parseScenarioForcing(task->request).scenario_id);
             PreparedForcing prepared = buildScenarioForcing(
                 QDir(this->config.output_directory).filePath(task->analysis_id),
                 analysis, task->request, input.reservoirs,

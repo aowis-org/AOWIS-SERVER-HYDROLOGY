@@ -47,7 +47,13 @@ The test exercises:
   cache-only pages, mass-balance consistency and cache reuse after restart;
 - discovering and reading jobs, rasters and the scenario after process restart;
 - bounded terrain-job admission (429 without disk artifacts), queued-job
-  cancellation, immediate slot reuse, and canceled-job persistence on restart.
+  cancellation, immediate slot reuse, and canceled-job persistence on restart;
+- saved storms: states, reading a result, duplicates, a server killed during a
+  calculation, and removal of exactly the files the storms owned.
+
+`tests/test_storms.cpp` covers saved storms in the service, including readers
+running while results are replaced and deleted.
+
 The separate offline pruning test checks that deletion is opt-in, restricted
 to terminal UUID manifests older than the minimum age, and does not traverse
 symlinked job directories or remove unrecognized data.

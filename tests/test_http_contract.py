@@ -602,6 +602,100 @@ class HttpContractTests(unittest.TestCase):
         self.assertEqual(self.expect_json(200, "GET", redistribution_path + "?offset=0&limit=50"),
                          redistribution)
 
+    def await_storm(self, path, state):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            storm = self.expect_json(200, "GET", path)
+            if storm["state"] != "calculating":
+                self.assertEqual(storm["state"], state, storm)
+                return storm
+            time.sleep(0.05)
+        self.fail("Storm calculation timed out")
+
+    def test_saved_storms(self):
+        self.map_server.native_shallow_pit = True
+        self.assertIs(self.expect_json(200, "GET", "/status")["saved_storms"], True)
+        manual = self.submit()["id"]
+        area = {"type": "Polygon", "coordinates": [[
+            [8.0, 50.0], [8.004, 50.0], [8.004, 50.004], [8.0, 50.004], [8.0, 50.0]]]}
+        request = {"name": "Starkregen", "project_id": "network 1", "geometry": area,
+                   "depth_mm": 20, "duration_seconds": 3600, "effective_runoff_fraction": 1}
+        for bad in (b"{bad", b"[]", {}, {**request, "id": "mine"}, {**request, "name": " "},
+                    {**request, "resolution_m": 30}, {**request, "depth_mm": "20"}):
+            self.expect_json(400, "POST", "/v1/storms", bad)
+        storm = self.expect_json(201, "POST", "/v1/storms", request)
+        self.assertEqual((storm["state"], storm["error"], storm["calculation"], storm["result"]),
+                         ("not_calculated", "", None, None))
+        self.assertEqual(storm["grid_mode"], "native")
+        path = "/v1/storms/" + storm["id"]
+        missing = "/v1/storms/" + str(uuid.uuid4())
+        for method, route in (("GET", missing), ("PATCH", missing), ("DELETE", missing),
+                              ("POST", missing + "/duplicate"), ("POST", missing + "/calculation"),
+                              ("DELETE", missing + "/calculation")):
+            self.expect_json(404, method, route)
+        self.expect_json(409, "DELETE", path + "/calculation")
+
+        started = self.expect_json(202, "POST", path + "/calculation")
+        self.assertEqual(started["state"], "calculating")
+        ready = self.await_storm(path, "ready")
+        result = ready["result"]
+        self.assertTrue(result["depth_available"])
+        self.assertEqual(self.expect_json(200, "POST", path + "/calculation"), ready)
+        scenario = f"/v1/jobs/{result['job_id']}/rainfall-scenarios/{result['scenario_id']}"
+        depth_path = scenario + "/inundation/depth?x=0&y=0&width=4&height=4"
+        depth = self.call("GET", depth_path)
+        self.assertEqual((depth[0], len(depth[2])), (200, 64))
+        self.assertEqual(self.expect_json(200, "GET", scenario + "/inundation/status")["state"],
+                         "completed")
+
+        listed = self.expect_json(200, "GET", "/v1/storms?project_id=network%201")["storms"]
+        self.assertEqual([entry["id"] for entry in listed], [storm["id"]])
+        self.assertNotIn("geometry", listed[0])
+        self.assertEqual(self.expect_json(200, "GET", "/v1/storms?project_id=x")["storms"], [])
+        copy = self.expect_json(201, "POST", path + "/duplicate", {"name": "Copy"})
+        self.assertEqual(copy["state"], "ready")
+        edited = self.expect_json(200, "PATCH", path, {"depth_mm": 50})
+        self.assertEqual(edited["state"], "outdated")
+        self.assertEqual(edited["result"]["settings"]["depth_mm"], 20)
+
+        # Kill the server in the middle of a calculation of other terrain.
+        self.map_server.terrain_release = threading.Event()
+        moved = {"type": "Polygon", "coordinates": [[
+            [8.1, 50.0], [8.104, 50.0], [8.104, 50.004], [8.1, 50.0]]]}
+        self.expect_json(200, "PATCH", path, {"geometry": moved})
+        self.expect_json(202, "POST", path + "/calculation")
+        while self.expect_json(200, "GET", path)["calculation"]["detail"] != "fetching-terrain":
+            time.sleep(0.01)
+        self.assertEqual(len(self.persisted_job_directories()), 3)
+        self.process.kill()
+        self.process.wait(timeout=5)
+        self.map_server.terrain_release.set()
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self.persisted_job_directories(), {manual, result["job_id"]})
+        interrupted = self.expect_json(200, "GET", path)
+        self.assertEqual(interrupted["state"], "failed")
+        self.assertIn("stopped", interrupted["error"])
+        self.assertTrue(interrupted["result"]["outdated"])
+        self.await_verified(result["job_id"])
+        self.assertEqual(self.call("GET", depth_path), depth)
+
+        self.expect_json(202, "POST", path + "/calculation")
+        self.await_storm(path, "ready")
+        for route in (path, "/v1/storms/" + copy["id"]):
+            self.assertIs(self.expect_json(200, "DELETE", route)["deleted"], True)
+        self.assertEqual(self.call("GET", depth_path)[0], 409)
+        self.assertEqual(self.persisted_job_directories(), {manual})
+        self.assertEqual(self.expect_json(200, "GET", "/v1/storms")["storms"], [])
+
+    def await_verified(self, job_id):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.expect_json(200, "GET", f"/v1/jobs/{job_id}")["artifact_verification"] != "pending":
+                return
+            time.sleep(0.05)
+        self.fail("Restored analysis was not verified")
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

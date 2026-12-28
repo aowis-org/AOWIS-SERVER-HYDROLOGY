@@ -22,13 +22,13 @@ class PruneSafetyTests(unittest.TestCase):
         self.root = Path(self.temporary.name) / "service" / "analyses"
         self.root.mkdir(parents=True)
 
-    def make_job(self, state="completed", age_days=45, manifest_id=None):
+    def make_job(self, state="completed", age_days=45, manifest_id=None, **details):
         identifier = str(uuid4())
         folder = self.root / identifier
         folder.mkdir()
         manifest = folder / "job.json"
         manifest.write_text(json.dumps({"id": identifier if manifest_id is None else manifest_id,
-                                        "state": state}), encoding="utf-8")
+                                        "state": state, **details}), encoding="utf-8")
         (folder / "result.f32").write_bytes(b"valuable analysis data")
         timestamp = time.time() - age_days * 86400
         os.utime(manifest, (timestamp, timestamp))
@@ -51,6 +51,7 @@ class PruneSafetyTests(unittest.TestCase):
         fresh = self.make_job("failed", 2)
         running = self.make_job("fetching-terrain", 45)
         incorrect = self.make_job("canceled", 45, manifest_id="unrelated-job")
+        storm = self.make_job("completed", 45, storm_terrain={"west": 8.0})
         target = self.root / "outside"
         target.mkdir()
         (target / "important").write_text("preserve", encoding="utf-8")
@@ -58,7 +59,7 @@ class PruneSafetyTests(unittest.TestCase):
         alias.symlink_to(target, target_is_directory=True)
         self.run_tool("--delete", "--confirm-server-stopped", "--older-than-days", "30")
         self.assertFalse(eligible.exists())
-        for retained in (fresh, running, incorrect, target, alias):
+        for retained in (fresh, running, incorrect, storm, target, alias):
             self.assertTrue(retained.exists() or retained.is_symlink(), retained)
         self.assertEqual((target / "important").read_text(), "preserve")
 

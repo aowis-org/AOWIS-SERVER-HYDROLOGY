@@ -21,6 +21,7 @@ run SWMM.
 | Catchments, downstream paths, channels, watershed outlines and affected-network queries | C++ core, service, HTTP | D8-derived drainage connectivity within the requested domain |
 | Original-DEM depression hierarchy, saddles, basin capacities and storage curves | C++ core, service, HTTP | Topographic storage without rainfall or flow timing |
 | Polygon rainfall scenarios and per-cell effective runoff | C++ core, service, HTTP | Event-total runoff volumes under an assumed runoff fraction |
+| Saved storms: named rainfall settings with their latest result | C++ service, HTTP | One request runs the whole static calculation; results stay viewable without recalculating |
 | Static fill–spill–merge-style redistribution | C++ core, service, HTTP | Volume allocation, basin storage and domain outflow, **not a dynamic flood model** |
 | Static ponded-depth raster | C++ core, service, HTTP | Conditional standing-water estimate; some partial merges cannot produce a valid raster |
 | Spill-contact geometry, alternative sibling allocations, calibrated hydraulic ratings | C++ core | Explicit diagnostics and optional physical laws; no control geometry is inferred from terrain alone |
@@ -44,7 +45,8 @@ uncalibrated hydraulic controls. See [Product scope and open questions](docs/ROA
 [Depression hierarchy](docs/DEPRESSION_HIERARCHY.md),
 [GeoTIFF fixture reader](docs/GEOTIFF.md).
 
-**Rainfall and static water:** [Rainfall scenarios](docs/RAINFALL_SCENARIOS.md),
+**Rainfall and static water:** [Saved storms](docs/SAVED_STORMS.md),
+[Rainfall scenarios](docs/RAINFALL_SCENARIOS.md),
 [Runoff redistribution](docs/RUNOFF_REDISTRIBUTION.md),
 [Asynchronous redistribution](docs/ASYNCHRONOUS_REDISTRIBUTION.md),
 [Cache format and lifecycle](docs/REDISTRIBUTION_CACHE.md),
@@ -351,11 +353,15 @@ and use `tools/prune_hydrology_analyses.py --output-directory PATH` to preview
 terminal-job archives older than 30 days (adjust with `--older-than-days`).
 Only `--delete --confirm-server-stopped` actually removes eligible UUID job
 folders **including all derived scenarios and simulations**. Nonterminal jobs,
-unknown directories and malformed manifests are preserved. There is no automatic
-age-based deletion or public purge operation: result deletion must not race
-running analysis or reads from GUI clients.
+unknown directories, malformed manifests and analyses of saved storms are
+preserved. There is no automatic age-based deletion.
+[Saved storms](docs/SAVED_STORMS.md) own their analyses and remove them online:
+deleting or recalculating a storm deletes result files no storm needs any more.
 Optional locally constrained breaching uses explicit maximum cut depth, path
 length, excavation volume and candidate budgets; fill is the default.
+
+For rainfall results, prefer `/v1/storms`: it runs all stages on the server and
+keeps the result ([Saved storms](docs/SAVED_STORMS.md)).
 
 Useful GET/POST endpoints after job completion:
 

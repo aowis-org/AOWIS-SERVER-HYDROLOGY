@@ -5,6 +5,7 @@
 #include <aowis/hydrology/redistribution_archive.h>
 #include <aowis/hydrology/spatial_queries.h>
 
+#include "scenario_pin.h"
 #include "service_limits.h"
 
 #include <QCoreApplication>
@@ -76,6 +77,16 @@ struct AnalysisService::Job
     QString artifact_verification = QStringLiteral("verified");
     std::chrono::steady_clock::time_point queued_at{};
     std::atomic<bool> cancelled {false};
+    // Terrain request of the saved storms owning this analysis, else empty.
+    QJsonObject storm_terrain;
+    // Set when a discarded analysis is waiting for its last user.
+    QString discarded_directory;
+
+    ~Job()
+    {
+        if (!this->discarded_directory.isEmpty())
+            QDir(this->discarded_directory).removeRecursively();
+    }
 };
 
 struct AnalysisService::RainfallTask
@@ -131,6 +142,10 @@ bool safeJobId(const QString &id)
 const QString HeavyQueryBusy = QStringLiteral("Heavy query capacity busy; retry later");
 const QString VerificationPending =
     QStringLiteral("Analysis integrity verification in progress; retry later");
+// Scenarios in a storm-owned analysis are deleted with their storm, so nobody
+// else may store one there.
+const QString StormTerrainReserved =
+    QStringLiteral("Invalid rainfall scenario: this terrain analysis belongs to saved storms");
 
 // Admission for synchronous whole-grid queries. A synchronous caller (no
 // cancellation flag) fails fast when all slots are taken; a cancellable
@@ -840,6 +855,8 @@ AnalysisService::~AnalysisService()
         for (const QSharedPointer<CoupledTask> &task : std::as_const(this->coupled_tasks))
             task->cancelled.store(true);
     }
+    // First, because a storm hands its last two stages to other workers.
+    stopStorms();
     this->rainfall_workers.waitForDone();
     this->catchment_workers.waitForDone();
     this->coupled_workers.waitForDone();
@@ -924,6 +941,7 @@ bool AnalysisService::initialize(QString *error)
     this->initialized = true;
     this->heavy_query_slots.release(this->config.max_concurrent_heavy_queries);
     restoreJobs();
+    restoreStorms();
     this->verification_workers.start([this]() { verifyRestoredArtifacts(); });
     return true;
 }
@@ -1124,6 +1142,8 @@ QJsonObject AnalysisService::jobJson(const QSharedPointer<Job> &job) const
     result.insert(QStringLiteral("maximum_potential_fill_m"), double(job->maximum_potential_fill_m));
     result.insert(QStringLiteral("basin_count"), double(job->basin_count));
     result.insert(QStringLiteral("stage_timings_ms"), job->stage_timings_ms);
+    if (!job->storm_terrain.isEmpty())
+        result.insert(QStringLiteral("storm_terrain"), job->storm_terrain);
     if (!job->terrain_fetch_details.isEmpty())
         result.insert(QStringLiteral("terrain_fetch_details"), job->terrain_fetch_details);
     if (!job->artifact_integrity.isEmpty())
@@ -1204,6 +1224,7 @@ void AnalysisService::restoreJobs()
         job->stage_timings_ms = saved.value(QStringLiteral("stage_timings_ms")).toObject();
         job->terrain_fetch_details = saved.value(QStringLiteral("terrain_fetch_details")).toObject();
         job->artifact_integrity = saved.value(QStringLiteral("artifact_integrity")).toObject();
+        job->storm_terrain = saved.value(QStringLiteral("storm_terrain")).toObject();
         bool damaged_artifacts = false;
         if (job->state == QStringLiteral("completed"))
         {
@@ -1474,6 +1495,12 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
 
 QString AnalysisService::submit(const AnalysisRequest &request, QString *error)
 {
+    return submitJob(request, {}, error);
+}
+
+QString AnalysisService::submitJob(const AnalysisRequest &request,
+                                   const QJsonObject &storm_terrain, QString *error)
+{
     if (error != nullptr) error->clear();
     const QString dataset = request.dataset.isEmpty() ? this->config.dataset : request.dataset;
     if (dataset != this->config.dataset ||
@@ -1559,6 +1586,7 @@ QString AnalysisService::submit(const AnalysisRequest &request, QString *error)
     job->id = id;
     job->dataset = dataset;
     job->native_aligned = request.native_aligned;
+    job->storm_terrain = storm_terrain;
     job->requested_bounds = {request.west, request.south, request.east, request.north};
     job->grid.columns = std::uint32_t(columns_d);
     job->grid.rows = std::uint32_t(rows_d);
@@ -1725,6 +1753,64 @@ bool AnalysisService::cancel(const QString &id)
         scheduleTerrainJobs();
     }
     return true;
+}
+
+QStringList AnalysisService::stormTerrains(const QJsonObject &storm_terrain) const
+{
+    QStringList ids;
+    QMutexLocker locker(&this->jobs_mutex);
+    for (const QSharedPointer<Job> &job : std::as_const(this->job_map))
+        if (job->state == QStringLiteral("completed") && job->storm_terrain == storm_terrain)
+            ids.append(job->id);
+    ids.sort();
+    return ids;
+}
+
+void AnalysisService::discardStormTerrain(const QString &id)
+{
+    // Declared before every lock: releasing the last reference deletes files.
+    QSharedPointer<Job> job;
+    {
+        QMutexLocker locker(&this->jobs_mutex);
+        job = this->job_map.value(id);
+        if (!job || job->storm_terrain.isEmpty() ||
+            (job->state != QStringLiteral("completed") &&
+             job->state != QStringLiteral("failed") &&
+             job->state != QStringLiteral("canceled")))
+            return;
+        this->job_map.remove(id);
+        job->discarded_directory = jobDirectory(id);
+    }
+    {
+        QMutexLocker locker(&this->rainfall_creation_mutex);
+        this->rainfall_committed_scenario_counts.remove(id);
+    }
+    {
+        QMutexLocker locker(&this->hierarchy_cache_mutex);
+        const auto cached = this->hierarchy_cache.take(id);
+        if (cached)
+        {
+            this->hierarchy_cache_order.removeOne(id);
+            this->hierarchy_cache_size -=
+                std::max<std::uint64_t>(1, cached->hierarchy.basins.size());
+        }
+    }
+    // Work on a removed analysis has no reader left; let it stop early.
+    {
+        QStringList catchments;
+        {
+            QMutexLocker locker(&this->catchment_tasks_mutex);
+            for (const QSharedPointer<CatchmentTask> &task : std::as_const(this->catchment_tasks))
+                if (task->analysis_id == id) catchments.append(task->id);
+        }
+        for (const QString &task_id : std::as_const(catchments))
+            cancelCatchmentTask(id, task_id, nullptr);
+    }
+    {
+        QMutexLocker locker(&this->coupled_tasks_mutex);
+        for (const QSharedPointer<CoupledTask> &task : std::as_const(this->coupled_tasks))
+            if (task->analysis_id == id) task->cancelled.store(true);
+    }
 }
 
 QByteArray AnalysisService::layerMime(const QString &layer)
@@ -2287,9 +2373,107 @@ QJsonObject loadRainfallManifest(const QString &folder, const QString &uuid)
 }
 }
 
+namespace Internal
+{
+void validateRainfallEvent(const QJsonObject &request)
+{
+    for (const QString &field : {QStringLiteral("depth_mm"),
+                                 QStringLiteral("duration_seconds"),
+                                 QStringLiteral("effective_runoff_fraction")})
+        if (!request.value(field).isDouble() ||
+            !std::isfinite(request.value(field).toDouble()))
+            throw std::invalid_argument("Invalid rainfall scenario numeric field");
+    const double depth = request.value(QStringLiteral("depth_mm")).toDouble();
+    const double duration = request.value(QStringLiteral("duration_seconds")).toDouble();
+    const double fraction = request.value(QStringLiteral("effective_runoff_fraction")).toDouble();
+    if (depth < 0.0 || depth > 100000.0 || duration <= 0.0 ||
+        duration > 31557600.0 || fraction < 0.0 || fraction > 1.0)
+        throw std::invalid_argument("Invalid rainfall scenario or DEM grid");
+}
+
+std::vector<GeographicPolygon> parseRainfallArea(const QJsonObject &request)
+{
+    return parseGeoJsonPolygons(request);
+}
+} // namespace Internal
+
+namespace
+{
+QString scenarioKey(const QString &id, const QString &scenario_uuid)
+{
+    return id + QLatin1Char('/') + scenario_uuid;
+}
+} // namespace
+
+AnalysisService::ScenarioPin::ScenarioPin(const AnalysisService &service, const QString &id,
+                                          const QString &scenario_uuid)
+    : service(service), id(id), scenario_uuid(scenario_uuid), key(scenarioKey(id, scenario_uuid))
+{
+    QMutexLocker locker(&service.scenario_pins_mutex);
+    if (service.retired_scenarios.contains(this->key))
+        throw std::invalid_argument("Unknown rainfall scenario UUID");
+    ++service.scenario_pins[this->key];
+}
+
+AnalysisService::ScenarioPin::~ScenarioPin()
+{
+    {
+        QMutexLocker locker(&this->service.scenario_pins_mutex);
+        if (--this->service.scenario_pins[this->key] > 0) return;
+        this->service.scenario_pins.remove(this->key);
+        if (!this->service.retired_scenarios.contains(this->key)) return;
+    }
+    QDir(this->service.scenarioDirectory(this->id, this->scenario_uuid)).removeRecursively();
+}
+
+QString AnalysisService::scenarioDirectory(const QString &id, const QString &scenario_uuid) const
+{
+    return QDir(jobDirectory(id)).filePath(
+        QStringLiteral("rainfall-scenarios/") + scenario_uuid);
+}
+
+bool AnalysisService::scenarioRetired(const QString &id, const QString &scenario_uuid) const
+{
+    QMutexLocker locker(&this->scenario_pins_mutex);
+    return this->retired_scenarios.contains(scenarioKey(id, scenario_uuid));
+}
+
+void AnalysisService::retireScenario(const QString &id, const QString &scenario_uuid)
+{
+    const QString key = scenarioKey(id, scenario_uuid);
+    {
+        QMutexLocker counts(&this->rainfall_creation_mutex);
+        bool unused = false;
+        {
+            QMutexLocker locker(&this->scenario_pins_mutex);
+            if (this->retired_scenarios.contains(key)) return;
+            // Kept for the lifetime of the process: UUIDs are never reused.
+            this->retired_scenarios.insert(key);
+            unused = !this->scenario_pins.contains(key);
+        }
+        const QHash<QString, int>::iterator committed =
+            this->rainfall_committed_scenario_counts.find(id);
+        if (committed != this->rainfall_committed_scenario_counts.end()) --committed.value();
+        // Otherwise the last pin deletes the files.
+        if (unused) QDir(scenarioDirectory(id, scenario_uuid)).removeRecursively();
+    }
+    QMutexLocker locker(&this->redistribution_tasks_mutex);
+    if (const QSharedPointer<RedistributionTask> task = this->redistribution_tasks.take(key))
+        task->cancelled.store(true);
+    if (const QSharedPointer<InundationTask> task = this->inundation_tasks.take(key))
+        task->cancelled.store(true);
+}
+
 QJsonObject AnalysisService::createRainfallScenario(
     const QString &id, const QJsonObject &request, QString *error) const
 {
+    const QSharedPointer<Job> item = completedJob(id, error);
+    if (!item) return {};
+    if (!item->storm_terrain.isEmpty())
+    {
+        if (error != nullptr) *error = StormTerrainReserved;
+        return {};
+    }
     return createRainfallScenarioImpl(id, request, nullptr, error);
 }
 
@@ -2333,7 +2517,7 @@ QJsonObject AnalysisService::createRainfallScenarioImpl(
                 const QDir existing(scenarios_folder);
                 for (const QString &uuid : existing.entryList(
                          QDir::Dirs | QDir::NoDotAndDotDot))
-                    if (QFileInfo::exists(existing.filePath(
+                    if (!scenarioRetired(id, uuid) && QFileInfo::exists(existing.filePath(
                             uuid + QStringLiteral("/scenario.json"))))
                         ++committed;
                 this->rainfall_committed_scenario_counts.insert(id, committed);
@@ -2465,30 +2649,22 @@ QJsonObject AnalysisService::startRainfallScenario(
     if (error != nullptr) error->clear();
     const QSharedPointer<Job> job_item = completedJob(id, error);
     if (!job_item) return {};
+    if (!job_item->storm_terrain.isEmpty())
+    {
+        if (error != nullptr) *error = StormTerrainReserved;
+        return {};
+    }
     // Reject structurally invalid input at submission time. All expensive
     // raster work and geometric intersection stays on the worker thread.
     try
     {
-        for (const QString &field : {QStringLiteral("depth_mm"),
-                                     QStringLiteral("duration_seconds"),
-                                     QStringLiteral("effective_runoff_fraction")})
-            if (!request.value(field).isDouble() ||
-                !std::isfinite(request.value(field).toDouble()))
-                throw std::invalid_argument("Invalid rainfall scenario numeric field");
         const QJsonValue name = request.value(QStringLiteral("name"));
         if ((!name.isUndefined() && !name.isString()) ||
             name.toString().size() > 128 || name.toString().contains(QChar('\n')) ||
             name.toString().contains(QChar('\r')))
             throw std::invalid_argument("Invalid rainfall scenario name");
-        const double depth = request.value(QStringLiteral("depth_mm")).toDouble();
-        const double duration = request.value(QStringLiteral("duration_seconds")).toDouble();
-        const double fraction = request.value(QStringLiteral("effective_runoff_fraction")).toDouble();
-        if (depth < 0.0 || depth > 100000.0 || duration <= 0.0 ||
-            duration > 31557600.0 || fraction < 0.0 || fraction > 1.0)
-            throw std::invalid_argument("Invalid rainfall scenario or DEM grid");
-        const auto polygons = parseGeoJsonPolygons(request);
-        if (polygons.empty() || polygons.size() > 32)
-            throw std::invalid_argument("Invalid rainfall scenario or DEM grid");
+        Internal::validateRainfallEvent(request);
+        (void)Internal::parseRainfallArea(request);
     }
     catch (const std::exception &ex)
     {
@@ -2649,7 +2825,8 @@ QJsonArray AnalysisService::rainfallScenarios(const QString &id, QString *error)
             QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
         for (const QString &uuid : identifiers)
         {
-            if (!QFileInfo::exists(QDir(folder).filePath(uuid + QStringLiteral("/scenario.json"))))
+            if (scenarioRetired(id, uuid) ||
+                !QFileInfo::exists(QDir(folder).filePath(uuid + QStringLiteral("/scenario.json"))))
                 continue;
             // One damaged manifest must not hide every other scenario.
             try { output.append(loadRainfallManifest(folder, uuid)); }
@@ -2676,6 +2853,7 @@ QJsonObject AnalysisService::rainfallScenario(
     if (!item) return {};
     try
     {
+        const ScenarioPin pin(*this, id, scenario_uuid);
         return loadRainfallManifest(QDir(jobDirectory(id)).filePath(
             QStringLiteral("rainfall-scenarios")), scenario_uuid);
     }
@@ -2703,6 +2881,7 @@ QByteArray AnalysisService::rainfallRunoffWindow(
     }
     try
     {
+        const ScenarioPin pin(*this, id, scenario_uuid);
         const QString folder = QDir(jobDirectory(id)).filePath(
             QStringLiteral("rainfall-scenarios"));
         (void)loadRainfallManifest(folder, scenario_uuid);
@@ -3082,6 +3261,7 @@ QJsonObject AnalysisService::rainfallRedistributionImpl(
     }
     try
     {
+        const ScenarioPin pin(*this, id, scenario_uuid);
         const QString folder = jobDirectory(id);
         const QString scenario_root = QDir(folder).filePath(QStringLiteral("rainfall-scenarios"));
         const QJsonObject manifest = loadRainfallManifest(scenario_root, scenario_uuid);
@@ -3174,11 +3354,6 @@ QJsonObject AnalysisService::rainfallRedistributionImpl(
 
 namespace
 {
-QString redistributionTaskKey(const QString &analysis_id, const QString &scenario_id)
-{
-    return analysis_id + QLatin1Char('/') + scenario_id;
-}
-
 QJsonObject redistributionTaskJson(const QString &analysis_id, const QString &scenario_id,
                                    const QString &task_id, const QString &state,
                                    const QString &message, bool cached)
@@ -3203,6 +3378,7 @@ QJsonObject AnalysisService::rainfallRedistributionStatus(
     if (!item) return {};
     try
     {
+        const ScenarioPin pin(*this, id, scenario_uuid);
         const QString folder = jobDirectory(id);
         const QString scenario_root = QDir(folder).filePath(QStringLiteral("rainfall-scenarios"));
         const QJsonObject manifest = loadRainfallManifest(scenario_root, scenario_uuid);
@@ -3229,7 +3405,7 @@ QJsonObject AnalysisService::rainfallRedistributionStatus(
         {
             QMutexLocker locker(&this->redistribution_tasks_mutex);
             const QSharedPointer<RedistributionTask> task = this->redistribution_tasks.value(
-                redistributionTaskKey(id, scenario_uuid));
+                scenarioKey(id, scenario_uuid));
             if (task)
             {
                 task_id = task->id;
@@ -3259,7 +3435,7 @@ QJsonObject AnalysisService::startRainfallRedistribution(
     const QJsonObject current = rainfallRedistributionStatus(id, scenario_uuid, error);
     if (current.isEmpty()) return {};
     if (current.value(QStringLiteral("cache_ready")).toBool()) return current;
-    const QString key = redistributionTaskKey(id, scenario_uuid);
+    const QString key = scenarioKey(id, scenario_uuid);
     QSharedPointer<RedistributionTask> task;
     {
         QMutexLocker locker(&this->redistribution_tasks_mutex);
@@ -3278,6 +3454,7 @@ QJsonObject AnalysisService::startRainfallRedistribution(
             try
             {
                 const QSharedPointer<Job> job_item = findJob(id);
+                if (!job_item) throw std::runtime_error("Unknown terrain job");
                 const QString folder = jobDirectory(id);
                 const QString scenario_root = QDir(folder).filePath(
                     QStringLiteral("rainfall-scenarios"));
@@ -3359,7 +3536,7 @@ bool AnalysisService::cancelRainfallRedistribution(
     const QString &id, const QString &scenario_uuid, QString *error)
 {
     if (error != nullptr) error->clear();
-    const QString key = redistributionTaskKey(id, scenario_uuid);
+    const QString key = scenarioKey(id, scenario_uuid);
     QMutexLocker locker(&this->redistribution_tasks_mutex);
     const QSharedPointer<RedistributionTask> task = this->redistribution_tasks.value(key);
     if (!task || (task->state != QStringLiteral("running") &&
@@ -3590,6 +3767,7 @@ QJsonObject AnalysisService::staticInundationStatus(
     if (!item) return {};
     try
     {
+        const ScenarioPin pin(*this, id, scenario_uuid);
         const QString job_folder = jobDirectory(id);
         const QString scenario_root = QDir(job_folder).filePath(QStringLiteral("rainfall-scenarios"));
         (void)loadRainfallManifest(scenario_root, scenario_uuid);
@@ -3617,7 +3795,7 @@ QJsonObject AnalysisService::staticInundationStatus(
         {
             QMutexLocker locker(&this->redistribution_tasks_mutex);
             const QSharedPointer<InundationTask> task = this->inundation_tasks.value(
-                redistributionTaskKey(id, scenario_uuid));
+                scenarioKey(id, scenario_uuid));
             if (task)
             {
                 task_id = task->id;
@@ -3649,6 +3827,7 @@ QJsonObject AnalysisService::startStaticInundation(
     try
     {
         const QSharedPointer<Job> job_item = findJob(id);
+        if (!job_item) throw std::runtime_error("Unknown terrain job");
         const QString folder = jobDirectory(id);
         const QString scenario_folder = QDir(folder).filePath(
             QStringLiteral("rainfall-scenarios/") + scenario_uuid);
@@ -3669,7 +3848,7 @@ QJsonObject AnalysisService::startStaticInundation(
         if (error != nullptr) *error = QString::fromUtf8(ex.what());
         return {};
     }
-    const QString key = redistributionTaskKey(id, scenario_uuid);
+    const QString key = scenarioKey(id, scenario_uuid);
     QSharedPointer<InundationTask> task;
     {
         QMutexLocker locker(&this->redistribution_tasks_mutex);
@@ -3687,6 +3866,7 @@ QJsonObject AnalysisService::startStaticInundation(
             try
             {
                 const QSharedPointer<Job> job_item = findJob(id);
+                if (!job_item) throw std::runtime_error("Unknown terrain job");
                 const QString folder = jobDirectory(id);
                 const QString scenario_folder = QDir(folder).filePath(
                     QStringLiteral("rainfall-scenarios/") + scenario_uuid);
@@ -3723,6 +3903,18 @@ QJsonObject AnalysisService::startStaticInundation(
                                QString(), {});
 }
 
+void AnalysisService::calculateStaticInundation(
+    const QString &id, const QString &scenario_uuid,
+    const std::atomic<bool> *cancel_requested) const
+{
+    const QSharedPointer<Job> item = findJob(id);
+    if (!item) throw std::runtime_error("Unknown terrain job");
+    const ScenarioPin pin(*this, id, scenario_uuid);
+    calculateInundationCache(id, scenario_uuid, jobDirectory(id),
+        scenarioDirectory(id, scenario_uuid), item->grid, this->config.maximum_cells,
+        cancel_requested);
+}
+
 void AnalysisService::runInundationTask(const QSharedPointer<InundationTask> &task)
 {
     {
@@ -3733,15 +3925,7 @@ void AnalysisService::runInundationTask(const QSharedPointer<InundationTask> &ta
     try
     {
         if (!task->cancelled.load())
-        {
-            const QSharedPointer<Job> job_item = findJob(task->analysis_id);
-            if (!job_item) throw std::runtime_error("Unknown terrain job");
-            const QString folder = jobDirectory(task->analysis_id);
-            const QString scenario_folder = QDir(folder).filePath(
-                QStringLiteral("rainfall-scenarios/") + task->scenario_id);
-            calculateInundationCache(task->analysis_id, task->scenario_id, folder,
-                scenario_folder, job_item->grid, this->config.maximum_cells, &task->cancelled);
-        }
+            calculateStaticInundation(task->analysis_id, task->scenario_id, &task->cancelled);
     }
     catch (const std::exception &ex) { error = QString::fromUtf8(ex.what()); }
     {
@@ -3768,7 +3952,7 @@ bool AnalysisService::cancelStaticInundation(
     const QString &id, const QString &scenario_uuid, QString *error)
 {
     if (error != nullptr) error->clear();
-    const QString key = redistributionTaskKey(id, scenario_uuid);
+    const QString key = scenarioKey(id, scenario_uuid);
     QMutexLocker locker(&this->redistribution_tasks_mutex);
     const QSharedPointer<InundationTask> task = this->inundation_tasks.value(key);
     if (!task || (task->state != QStringLiteral("queued") &&
@@ -3800,6 +3984,7 @@ QByteArray AnalysisService::staticInundationDepthWindow(
     }
     try
     {
+        const ScenarioPin pin(*this, id, scenario_uuid);
         const QString job_folder = jobDirectory(id);
         const QString scenario_root = QDir(job_folder).filePath(QStringLiteral("rainfall-scenarios"));
         (void)loadRainfallManifest(scenario_root, scenario_uuid);

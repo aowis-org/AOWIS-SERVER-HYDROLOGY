@@ -24,7 +24,7 @@ namespace Aowis::Hydrology
 class HttpRequest
 {
 public:
-    enum class Method { Get, Post, Delete };
+    enum class Method { Get, Post, Patch, Delete };
     explicit HttpRequest(const httplib::Request &request)
         : content(QByteArray(request.body.data(), qsizetype(request.body.size()))),
           target(QUrl::fromEncoded(QByteArray(request.target.data(),
@@ -134,6 +134,7 @@ public:
         {
         case HttpRequest::Method::Get: Get(target, std::move(bridge)); break;
         case HttpRequest::Method::Post: Post(target, std::move(bridge)); break;
+        case HttpRequest::Method::Patch: Patch(target, std::move(bridge)); break;
         case HttpRequest::Method::Delete: Delete(target, std::move(bridge)); break;
         }
     }

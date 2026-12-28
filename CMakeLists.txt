@@ -153,9 +153,11 @@ if(AOWIS_HYDROLOGY_BUILD_SERVICE)
         src/service/service.cpp
         src/service/catchment_tasks.cpp
         src/service/coupled_simulation.cpp
+        src/service/storms.cpp
         src/service/terrain_source.cpp
         src/service/native_cell_elevations.h
         src/service/service_limits.h
+        src/service/scenario_pin.h
     )
     add_library(AOWIS::HydrologyService ALIAS aowis-hydrology-service)
     target_compile_features(aowis-hydrology-service PUBLIC cxx_std_20)
@@ -359,6 +361,11 @@ if(BUILD_TESTING)
         target_link_libraries(aowis-hydrology-service-test PRIVATE AOWIS::HydrologyService)
         add_test(NAME aowis-hydrology-service COMMAND aowis-hydrology-service-test)
         set_tests_properties(aowis-hydrology-service PROPERTIES LABELS "hydrology;aowis")
+
+        add_executable(aowis-hydrology-storms-test tests/test_storms.cpp)
+        target_link_libraries(aowis-hydrology-storms-test PRIVATE AOWIS::HydrologyService)
+        add_test(NAME aowis-hydrology-storms COMMAND aowis-hydrology-storms-test)
+        set_tests_properties(aowis-hydrology-storms PROPERTIES LABELS "hydrology;aowis")
 
         add_executable(aowis-hydrology-http-status-test tests/test_http_status.cpp)
         target_link_libraries(aowis-hydrology-http-status-test PRIVATE Qt6::Core)

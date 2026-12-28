@@ -3,6 +3,7 @@
 
 Never run this while Hydrology is serving requests. Dry-run is the default.
 Only UUID directories with matching, terminal job manifests are eligible.
+Analyses owned by saved storms are kept: delete the storm instead.
 Derived rainfall, redistribution, inundation and simulation artifacts inside a
 selected analysis are deleted with their parent analysis.
 """
@@ -40,8 +41,9 @@ def terminal_aged_job(folder: Path, cutoff: float) -> bool:
             return False
         with manifest.open("r", encoding="utf-8") as source:
             details = json.load(source)
+        # Results of saved storms are removed by deleting the storm.
         return (isinstance(details, dict) and details.get("id") == folder.name and
-                details.get("state") in TERMINAL)
+                details.get("state") in TERMINAL and not details.get("storm_terrain"))
     except (OSError, UnicodeError, ValueError, TypeError):
         return False
 
