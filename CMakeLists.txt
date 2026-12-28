@@ -75,6 +75,7 @@ add_library(aowis-hydrology-core STATIC
     include/aowis/hydrology/inundation.h
     include/aowis/hydrology/storm_flow.h
     include/aowis/hydrology/waterways.h
+    include/aowis/hydrology/waterway_index.h
     include/aowis/hydrology/depression_archive.h
     include/aowis/hydrology/depression_hierarchy.h
     include/aowis/hydrology/geometry.h

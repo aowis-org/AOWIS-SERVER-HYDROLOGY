@@ -335,6 +335,59 @@ class RegionalStormTests(unittest.TestCase):
         self.json(400, "GET", f"{base}/waterways?{view}&min_upstream_area_km2=0&tolerance_m=10")
         self.json(400, "GET", f"{base}/waterways?{view}")
 
+    def test_waterway_index(self):
+        """Older results get their index on request; the rivers never depend on it."""
+        path = self.storm(8.1, 49.1, 8.2, 49.2)
+        storm, _count = self.calculate(path)
+        self.assertTrue(self.json(200, "GET", "/status")["waterway_index"])
+        folder = self.root / "analyses" / storm["result"]["job_id"]
+        stored, manifest = folder / "waterways-v1.bin", folder / "waterways-v1.json"
+        base = f"/v1/jobs/{storm['result']['job_id']}/waterways"
+        index = self.json(200, "GET", base + "/index")
+        self.assertEqual((index["state"], index["progress"], index["size_bytes"]),
+                         ("completed", 1, stored.stat().st_size))
+        self.assertGreater(stored.stat().st_size, 1000)
+        self.assertEqual(self.json(200, "POST", base + "/index"), index)
+        # Below 400 cells the terrain itself is read.
+        requests = [f"{base}?west=8.0&south=49.0&east=8.3&north=49.3&min_upstream_area_km2={area}"
+                    "&tolerance_m=20" for area in (0.05, 0.5, 3)]
+        rivers = [self.json(200, "GET", request) for request in requests]
+        self.assertTrue(all(answer["lines"] for answer in rivers))
+        first = stored.read_bytes()
+
+        # A result from before this feature, after a restart.
+        self.stop_server()
+        stored.unlink()
+        manifest.unlink()
+        self.start_server()
+        deadline = time.monotonic() + 30
+        while self.call("GET", base + "/index")[0] == 503:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assertEqual(self.json(200, "GET", base + "/index")["state"], "not_started")
+        self.assertEqual([self.json(200, "GET", request) for request in requests], rivers)
+        self.assertFalse(manifest.exists())
+        self.assertIn(self.call("POST", base + "/index")[0], (200, 202))
+        while (index := self.json(200, "GET", base + "/index"))["state"] != "completed":
+            self.assertIn(index["state"], ("queued", "running"))
+            self.assertTrue(0 <= index["progress"] <= 1)
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assertEqual(stored.read_bytes(), first)
+        self.assertEqual([self.json(200, "GET", request) for request in requests], rivers)
+
+        # A damaged one is noticed and not used.
+        stored.write_bytes(first[:-1] + bytes([first[-1] ^ 1]))
+        self.assertEqual([self.json(200, "GET", request) for request in requests], rivers)
+        self.assertEqual(self.json(200, "GET", base + "/index")["state"], "not_started")
+        self.json(404, "GET", "/v1/jobs/unknown/waterways/indexes")
+        self.json(409, "POST", "/v1/jobs/unknown/waterways/index")
+
+        self.json(200, "DELETE", path)
+        while folder.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
     def calculate(self, path):
         """The finished storm and the number of requests it took."""
         before = len(self.map_server.requests)

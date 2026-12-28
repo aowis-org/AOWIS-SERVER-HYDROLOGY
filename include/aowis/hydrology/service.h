@@ -182,6 +182,11 @@ public:
     // Streams with their flow direction for drawing them at one scale, for a
     // terrain of any size; see docs/STORM_FLOW.md.
     QJsonObject waterways(const QString &id, const WaterwayRequest &request, QString *error) const;
+    // With an index waterways() reads only the streams instead of all land in
+    // the window. New analyses have one; for older ones it is built once, on
+    // request. Without it waterways() works as well, only slower.
+    QJsonObject startWaterwayIndex(const QString &id, QString *error);
+    QJsonObject waterwayIndexStatus(const QString &id, QString *error) const;
     // A WGS84 GeoJSON Polygon/MultiPolygon rainfall *selection*. Returns
     // the topologically downstream-affected channels, not rainfall volumes.
     QJsonObject affectedNetwork(const QString &id, const QJsonObject &request,
@@ -323,6 +328,7 @@ private:
     struct RedistributionTask;
     struct InundationTask;
     struct FlowTask;
+    struct WaterwayIndexTask;
     struct CoupledTask
     {
         QString id;
@@ -355,6 +361,7 @@ private:
     void runCoupledTask(const QSharedPointer<CoupledTask> &task);
     void runInundationTask(const QSharedPointer<InundationTask> &task);
     void runFlowTask(const QSharedPointer<FlowTask> &task);
+    void runWaterwayIndexTask(const QSharedPointer<WaterwayIndexTask> &task);
     void runRedistributionTask(const QSharedPointer<RedistributionTask> &task);
     QJsonObject rainfallRedistributionImpl(const QString &id, const QString &scenario_uuid,
                                            int offset, int limit, bool allow_calculation,
@@ -463,6 +470,10 @@ private:
     QHash<QString, QSharedPointer<InundationTask>> inundation_tasks;
     QHash<QString, QSharedPointer<FlowTask>> flow_tasks;
     QThreadPool redistribution_workers;
+    mutable QMutex waterway_index_tasks_mutex;
+    QHash<QString, QSharedPointer<WaterwayIndexTask>> waterway_index_tasks; // by analysis
+    // On its own, so that it does not wait for the calculation of a storm.
+    QThreadPool waterway_index_workers;
     mutable QMutex coupled_tasks_mutex;
     QHash<QString, QSharedPointer<CoupledTask>> coupled_tasks;
     QQueue<QString> coupled_task_order; // bounded terminal-status retention

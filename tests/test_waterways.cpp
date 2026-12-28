@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include <aowis/hydrology/analysis.h>
+#include <aowis/hydrology/waterway_index.h>
 #include <aowis/hydrology/waterways.h>
 
 #include <algorithm>
@@ -56,6 +57,20 @@ Waterways extract(const AnalysisResult &result, const WaterwayRequest &request)
         [&result](std::uint64_t cell) { return result.upstream_area_m2[std::size_t(cell)]; }, request);
 }
 
+bool same(const Waterways &a, const Waterways &b)
+{
+    if (a.minimum_area_m2 != b.minimum_area_m2 || a.lines.size() != b.lines.size()) return false;
+    for (std::size_t i = 0; i < a.lines.size(); ++i)
+    {
+        if (a.lines[i].size() != b.lines[i].size()) return false;
+        for (std::size_t point = 0; point < a.lines[i].size(); ++point)
+            if (a.lines[i][point].position.x != b.lines[i][point].position.x ||
+                a.lines[i][point].position.y != b.lines[i][point].position.y ||
+                a.lines[i][point].upstream_area_m2 != b.lines[i][point].upstream_area_m2) return false;
+    }
+    return true;
+}
+
 template <typename Exception, typename Action>
 bool throws(const Action &action)
 {
@@ -65,8 +80,74 @@ bool throws(const Action &action)
 }
 }
 
+namespace
+{
+// The index gives exactly the same lines, bit for bit.
+void testIndex(bool utm)
+{
+    const AnalysisResult result = analysis(utm);
+    const RasterGeometry &geometry = result.source.geometry;
+    const DownstreamReader downstream = [&result](std::uint64_t cell)
+    { return result.downstream[std::size_t(cell)]; };
+    const UpstreamAreaReader area = [&result](std::uint64_t cell)
+    { return result.upstream_area_m2[std::size_t(cell)]; };
+    std::atomic<int> finished = 0;
+    const WaterwayIndexData data = buildWaterwayIndex(geometry, Columns, Rows, downstream, area,
+        [&finished](double done) { if (done == 1.0) ++finished; });
+    assert(finished == 1);
+    std::vector<std::uint8_t> bytes;
+    for (const std::vector<StoredWaterwayCell> &block : data.blocks)
+        for (const StoredWaterwayCell &cell : block) bytes.insert(bytes.end(), cell.begin(), cell.end());
+    const double minimum = data.layout.minimum_area_m2;
+    assert(minimum == waterwayIndexMinimumArea(geometry, Columns, Rows));
+    const auto streams = std::count_if(result.upstream_area_m2.begin(), result.upstream_area_m2.end(),
+        [minimum](double value) { return value >= minimum; });
+    assert(streams > 200 && data.layout.cells() == std::uint64_t(streams) &&
+           bytes.size() == std::size_t(streams) * sizeof(StoredWaterwayCell));
+
+    const WaterwayIndex index{data.layout, bytes.data()};
+    std::size_t lines = 0;
+    WaterwayRequest request;
+    for (const DrainageWindow &window : {DrainageWindow{7.0, 49.0, 10.0, 51.0},
+             DrainageWindow{8.01, 49.955, 8.03, 49.98}, DrainageWindow{9.005, 49.62, 9.04, 49.64},
+             DrainageWindow{8.02, 49.9, 8.0203, 50.0}, DrainageWindow{12.0, 49.0, 13.0, 50.0}})
+        for (const double factor : {1.0, 1.7, 2.0, 4.0, 9.0, 1.0e6})
+            for (const std::uint64_t maximum : {2000000, 300, 20})
+            {
+                request.window = window;
+                request.minimum_area_m2 = minimum * factor;
+                request.maximum_cells = maximum;
+                request.tolerance_m = factor * 10.0;
+                const Waterways found = extractWaterways(geometry, Columns, Rows, index, request);
+                assert(same(found, extract(result, request)));
+                lines += found.lines.size();
+            }
+    assert(lines > 50);
+
+    request.minimum_area_m2 = minimum * 0.99;
+    assert(throws<std::invalid_argument>([&] { extractWaterways(geometry, Columns, Rows, index, request); }));
+    request.minimum_area_m2 = minimum;
+    request.window = {7.0, 49.0, 10.0, 51.0};
+    std::vector<std::uint8_t> damaged(bytes.size(), 0xFF);
+    assert(throws<std::runtime_error>([&]
+    { extractWaterways(geometry, Columns, Rows, WaterwayIndex{data.layout, damaged.data()}, request); }));
+    const std::atomic<bool> canceled = true;
+    assert(throws<std::runtime_error>([&]
+    { buildWaterwayIndex(geometry, Columns, Rows, downstream, area, {}, &canceled); }));
+
+    // No streams at all.
+    const WaterwayIndexData none = buildWaterwayIndex(geometry, Columns, Rows, downstream,
+        [](std::uint64_t) { return 1.0; });
+    assert(none.layout.cells() == 0 &&
+           extractWaterways(geometry, Columns, Rows, WaterwayIndex{none.layout, nullptr}, request).lines.empty());
+}
+}
+
 int main()
 {
+    testIndex(false);
+    testIndex(true);
+
     const AnalysisResult result = analysis(false);
     WaterwayRequest request;
     request.window = {7.0, 49.0, 9.0, 51.0};

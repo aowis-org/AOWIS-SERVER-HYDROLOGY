@@ -38,8 +38,8 @@ struct CalculationSize
 inline constexpr double MemoryBytesPerCell = 26.0;
 // What finding the basins at the same time adds to it.
 inline constexpr double BasinMemoryBytesPerCell = 20.0;
-// All rasters of a terrain analysis and one rainfall scenario.
-inline constexpr double DiskBytesPerCell = 56.0;
+// All rasters of a terrain analysis, its waterway index and one rainfall scenario.
+inline constexpr double DiskBytesPerCell = 58.0;
 inline constexpr double FixedMemoryBytes = 64.0 * 1024 * 1024;
 
 double requiredMemoryBytes(std::uint64_t cells);

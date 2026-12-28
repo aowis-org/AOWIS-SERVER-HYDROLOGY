@@ -5,6 +5,7 @@
 #include <aowis/hydrology/redistribution_archive.h>
 #include <aowis/hydrology/spatial_queries.h>
 #include <aowis/hydrology/storm_flow.h>
+#include <aowis/hydrology/waterway_index.h>
 
 #include "calculation_estimate.h"
 #include "scenario_pin.h"
@@ -149,6 +150,16 @@ struct AnalysisService::FlowTask
     std::atomic<bool> cancelled {false};
 };
 
+struct AnalysisService::WaterwayIndexTask
+{
+    // Keeps the files while they are read.
+    QSharedPointer<Job> job;
+    QString state = QStringLiteral("queued");
+    QString error;
+    std::atomic<double> progress {0.0};
+    std::atomic<bool> cancelled {false};
+};
+
 struct AnalysisService::RedistributionTask
 {
     QString id;
@@ -264,6 +275,8 @@ void checkStopped(const std::atomic<bool> *stop_requested)
 
 // Remembers the digest of a file this process has just written or verified.
 void rememberDigest(const QString &path, const QString &sha256);
+// Whether the file has this digest; reads it only if that is not known yet.
+bool hasDigest(const QString &path, const QString &sha256, const std::atomic<bool> *stop);
 
 // IEEE754 and integer arrays are written to stable little-endian files.
 // Outputs are immutable for the lifetime of a completed job. value(index)
@@ -932,6 +945,114 @@ struct StoredFlowGraph
     MappedRaster areas;
 };
 
+// --- Waterway index -----------------------------------------------------------------
+// Made from the flow graph of an analysis and stored beside it. It is no primary
+// artifact: without it, or when it is damaged, the flow graph is read instead.
+
+const QString WaterwayIndexManifest = QStringLiteral("waterways-v1.json");
+const QString WaterwayIndexFile = QStringLiteral("waterways-v1.bin");
+const QString WaterwayIndexSchema = QStringLiteral("aowis-waterway-index-v1");
+
+struct StoredWaterwayIndex
+{
+    WaterwayIndexLayout layout;
+    QString sha256;
+    std::uint64_t bytes() const { return this->layout.cells() * sizeof(StoredWaterwayCell); }
+};
+
+// Empty unless the index is complete.
+std::optional<StoredWaterwayIndex> storedWaterwayIndex(const QString &job_folder)
+{
+    const QDir folder(job_folder);
+    QFile file(folder.filePath(WaterwayIndexManifest));
+    if (!file.open(QIODevice::ReadOnly) || file.size() > 65536) return std::nullopt;
+    const QJsonObject manifest = QJsonDocument::fromJson(file.readAll()).object();
+    StoredWaterwayIndex index;
+    index.sha256 = manifest.value(QStringLiteral("sha256")).toString();
+    index.layout.minimum_area_m2 = manifest.value(QStringLiteral("minimum_area_m2")).toDouble();
+    for (const QJsonValue value : manifest.value(QStringLiteral("level_cells")).toArray())
+    {
+        const double cells = value.toDouble(-1.0);
+        if (!(cells >= 0.0 && cells <= double(MaximumGridCells))) return std::nullopt;
+        index.layout.level_cells.push_back(std::uint64_t(cells));
+    }
+    if (manifest.value(QStringLiteral("schema")).toString() != WaterwayIndexSchema ||
+        index.sha256.size() != 64 || !(index.layout.minimum_area_m2 > 0.0) ||
+        index.layout.level_cells.empty() || index.layout.level_cells.size() > 64)
+        return std::nullopt;
+    const QFileInfo cells(folder.filePath(WaterwayIndexFile));
+    if (!cells.isFile() || std::uint64_t(cells.size()) != index.bytes()) return std::nullopt;
+    return index;
+}
+
+void saveWaterwayIndex(const QString &job_folder, const ElevationGrid &grid,
+                       std::atomic<double> *progress, const std::atomic<bool> *cancel_requested)
+{
+    // About what reading takes of the time; the rest is writing.
+    constexpr double reading = 0.8;
+    const auto report = [progress](double done) { if (progress != nullptr) progress->store(done); };
+    const StoredFlowGraph graph(grid, job_folder);
+    const WaterwayIndexData data = buildWaterwayIndex(grid.geometry, grid.columns, grid.rows,
+        graph.downstream(), graph.upstreamArea(),
+        [&report](double done) { report(reading * done); }, cancel_requested);
+    const QDir folder(job_folder);
+    QSaveFile file(folder.filePath(WaterwayIndexFile));
+    if (!file.open(QIODevice::WriteOnly)) throw std::runtime_error("Cannot create waterway index");
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    std::uint64_t written = 0;
+    for (const std::vector<StoredWaterwayCell> &block : data.blocks)
+    {
+        checkStopped(cancel_requested);
+        if (block.empty()) continue;
+        const QByteArrayView bytes(block.front().data(), qsizetype(block.size() * sizeof(StoredWaterwayCell)));
+        hash.addData(bytes);
+        if (file.write(bytes.data(), bytes.size()) != bytes.size())
+            throw std::runtime_error("Cannot write waterway index");
+        written += block.size();
+        report(reading + (1.0 - reading) * double(written) / double(data.layout.cells()));
+    }
+    if (!file.commit()) throw std::runtime_error("Cannot save waterway index");
+    const QString sha256 = QString::fromLatin1(hash.result().toHex());
+    rememberDigest(folder.filePath(WaterwayIndexFile), sha256);
+    QJsonArray level_cells;
+    for (const std::uint64_t cells : data.layout.level_cells) level_cells.append(double(cells));
+    const QByteArray manifest = QJsonDocument(QJsonObject{
+        {QStringLiteral("schema"), WaterwayIndexSchema},
+        {QStringLiteral("minimum_area_m2"), data.layout.minimum_area_m2},
+        {QStringLiteral("level_cells"), level_cells},
+        {QStringLiteral("sha256"), sha256}
+    }).toJson(QJsonDocument::Compact);
+    // Written last: it marks the index as complete.
+    QSaveFile saved(folder.filePath(WaterwayIndexManifest));
+    if (!saved.open(QIODevice::WriteOnly) || saved.write(manifest) != manifest.size() || !saved.commit())
+        throw std::runtime_error("Cannot save waterway index");
+}
+
+// From the index where there is one that has streams this small.
+Waterways findWaterways(const QString &job_folder, const ElevationGrid &grid,
+                        const WaterwayRequest &request, const std::atomic<bool> *stop)
+{
+    const std::optional<StoredWaterwayIndex> index = storedWaterwayIndex(job_folder);
+    if (index && request.minimum_area_m2 >= index->layout.minimum_area_m2)
+    {
+        const QString path = QDir(job_folder).filePath(WaterwayIndexFile);
+        // Read in full only once per server run.
+        if (hasDigest(path, index->sha256, stop))
+        {
+            std::optional<MappedRaster> cells;
+            if (index->bytes() != 0) cells.emplace(path, index->bytes(), "Cannot read waterway index");
+            return extractWaterways(grid.geometry, grid.columns, grid.rows,
+                WaterwayIndex{index->layout, cells ? cells->bytes() : nullptr}, request, stop);
+        }
+        checkStopped(stop);
+        // Damaged. The next request for an index builds it again.
+        QFile::remove(QDir(job_folder).filePath(WaterwayIndexManifest));
+    }
+    const StoredFlowGraph graph(grid, job_folder);
+    return extractWaterways(grid.geometry, grid.columns, grid.rows,
+                            graph.downstream(), graph.upstreamArea(), request, stop);
+}
+
 QJsonObject channelNetworkJson(const ChannelNetwork &network,
                                const ElevationGrid &grid)
 {
@@ -991,6 +1112,7 @@ AnalysisService::AnalysisService(const ServiceConfig &config)
     this->rainfall_workers.setMaxThreadCount(2);
     this->catchment_workers.setMaxThreadCount(1);
     this->redistribution_workers.setMaxThreadCount(1);
+    this->waterway_index_workers.setMaxThreadCount(1);
     this->coupled_workers.setMaxThreadCount(1);
     this->verification_workers.setMaxThreadCount(1);
 }
@@ -1036,6 +1158,11 @@ AnalysisService::~AnalysisService()
             task->cancelled.store(true);
     }
     {
+        QMutexLocker locker(&this->waterway_index_tasks_mutex);
+        for (const QSharedPointer<WaterwayIndexTask> &task : std::as_const(this->waterway_index_tasks))
+            task->cancelled.store(true);
+    }
+    {
         QMutexLocker locker(&this->coupled_tasks_mutex);
         for (const QSharedPointer<CoupledTask> &task : std::as_const(this->coupled_tasks))
             task->cancelled.store(true);
@@ -1046,6 +1173,7 @@ AnalysisService::~AnalysisService()
     this->catchment_workers.waitForDone();
     this->coupled_workers.waitForDone();
     this->redistribution_workers.waitForDone();
+    this->waterway_index_workers.waitForDone();
     this->workers.waitForDone();
 }
 
@@ -1301,7 +1429,13 @@ void AnalysisService::verifyRestoredArtifacts()
             next->grid.rows, next->artifact_integrity, &reason, true, &this->stopping);
         // Reading a storm result needs the digests of its files as well. Take
         // them now instead of during the first request for a large result.
-        if (valid) rememberScenarioDigests(next->id);
+        if (valid)
+        {
+            rememberScenarioDigests(next->id);
+            if (const std::optional<StoredWaterwayIndex> index = storedWaterwayIndex(jobDirectory(next->id)))
+                (void)hasDigest(QDir(jobDirectory(next->id)).filePath(WaterwayIndexFile),
+                                index->sha256, &this->stopping);
+        }
         if (this->stopping.load()) return;
         {
             QMutexLocker locker(&this->jobs_mutex);
@@ -1758,6 +1892,16 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
                 artifactRecord(encoded.size(), QString::fromLatin1(basin_hash.result().toHex())));
         }
         record_stage(QStringLiteral("basin_persistence"), basin_save_started);
+        // After the memory of the analysis has been released, and while its files
+        // are still in the memory of the operating system.
+        const Clock::time_point index_started = Clock::now();
+        try { saveWaterwayIndex(folder.path(), job->grid, nullptr, &job->cancelled); }
+        catch (const std::exception &)
+        {
+            // Rivers are shown without it, too; the next request for it tries again.
+            checkStopped(&job->cancelled);
+        }
+        record_stage(QStringLiteral("waterway_index"), index_started);
         {
             QMutexLocker locker(&this->jobs_mutex);
             job->basin_count = hierarchy.basins.size();
@@ -2163,6 +2307,11 @@ void AnalysisService::discardStormTerrain(const QString &id)
             cancelCatchmentTask(id, task_id, nullptr);
     }
     {
+        QMutexLocker locker(&this->waterway_index_tasks_mutex);
+        if (const QSharedPointer<WaterwayIndexTask> task = this->waterway_index_tasks.take(id))
+            task->cancelled.store(true);
+    }
+    {
         QMutexLocker locker(&this->coupled_tasks_mutex);
         for (const QSharedPointer<CoupledTask> &task : std::as_const(this->coupled_tasks))
             if (task->analysis_id == id) task->cancelled.store(true);
@@ -2554,9 +2703,7 @@ QJsonObject AnalysisService::waterways(const QString &id, const WaterwayRequest 
     {
         const HeavyQuerySlot slot(this->heavy_query_slots, nullptr);
         if (!slot.acquired()) throw std::runtime_error(HeavyQueryBusy.toStdString());
-        const StoredFlowGraph graph(item->grid, jobDirectory(id));
-        const Waterways found = extractWaterways(item->grid.geometry, item->grid.columns,
-            item->grid.rows, graph.downstream(), graph.upstreamArea(), request, &this->stopping);
+        const Waterways found = findWaterways(jobDirectory(id), item->grid, request, &this->stopping);
         // About a decimetre, and four digits of the area.
         const auto degrees = [](double value) { return std::round(value * 1.0e6) / 1.0e6; };
         const auto square_kilometres = [](double square_metres)
@@ -2582,6 +2729,85 @@ QJsonObject AnalysisService::waterways(const QString &id, const WaterwayRequest 
         if (error != nullptr) *error = QString::fromUtf8(ex.what());
         return {};
     }
+}
+
+QJsonObject AnalysisService::waterwayIndexStatus(const QString &id, QString *error) const
+{
+    if (error != nullptr) error->clear();
+    const QSharedPointer<Job> item = completedJob(id, error);
+    if (!item) return {};
+    QString state = QStringLiteral("not_started");
+    QString problem;
+    double progress = 0.0;
+    {
+        // Before the files: a task ends after it has written them.
+        QMutexLocker locker(&this->waterway_index_tasks_mutex);
+        if (const QSharedPointer<WaterwayIndexTask> task = this->waterway_index_tasks.value(id))
+        {
+            state = task->state;
+            problem = task->error;
+            progress = task->progress.load();
+        }
+    }
+    if (const std::optional<StoredWaterwayIndex> index = storedWaterwayIndex(jobDirectory(id)))
+        return QJsonObject{{QStringLiteral("state"), QStringLiteral("completed")},
+                           {QStringLiteral("error"), QString()},
+                           {QStringLiteral("progress"), 1.0},
+                           {QStringLiteral("size_bytes"), double(index->bytes())}};
+    if (state == QStringLiteral("completed"))
+    {
+        state = QStringLiteral("not_started");
+        progress = 0.0;
+    }
+    return QJsonObject{{QStringLiteral("state"), state}, {QStringLiteral("error"), problem},
+                       {QStringLiteral("progress"), progress}};
+}
+
+QJsonObject AnalysisService::startWaterwayIndex(const QString &id, QString *error)
+{
+    const QJsonObject current = waterwayIndexStatus(id, error);
+    if (current.isEmpty() || current.value(QStringLiteral("state")) == QStringLiteral("completed"))
+        return current;
+    QSharedPointer<WaterwayIndexTask> task;
+    {
+        const QSharedPointer<Job> item = completedJob(id, error);
+        if (!item) return {};
+        QMutexLocker locker(&this->waterway_index_tasks_mutex);
+        const QSharedPointer<WaterwayIndexTask> existing = this->waterway_index_tasks.value(id);
+        if (!existing || (existing->state != QStringLiteral("queued") &&
+                          existing->state != QStringLiteral("running")))
+        {
+            task = QSharedPointer<WaterwayIndexTask>::create();
+            task->job = item;
+            this->waterway_index_tasks.insert(id, task);
+        }
+    }
+    if (task) this->waterway_index_workers.start([this, task]() { runWaterwayIndexTask(task); });
+    return waterwayIndexStatus(id, error);
+}
+
+void AnalysisService::runWaterwayIndexTask(const QSharedPointer<WaterwayIndexTask> &task)
+{
+    QSharedPointer<Job> job;
+    {
+        QMutexLocker locker(&this->waterway_index_tasks_mutex);
+        task->state = QStringLiteral("running");
+        // Released at the end of this function, after the lock: that can delete
+        // the files of a removed storm.
+        job = std::move(task->job);
+    }
+    QString problem;
+    try
+    {
+        checkStopped(&task->cancelled);
+        // Requested again just when it had been finished.
+        if (!storedWaterwayIndex(jobDirectory(job->id)))
+            saveWaterwayIndex(jobDirectory(job->id), job->grid, &task->progress, &task->cancelled);
+    }
+    catch (const std::exception &ex) { problem = QString::fromUtf8(ex.what()); }
+    QMutexLocker locker(&this->waterway_index_tasks_mutex);
+    task->state = problem.isEmpty() ? QStringLiteral("completed") : QStringLiteral("failed");
+    task->error = problem;
 }
 
 QJsonObject AnalysisService::affectedNetwork(const QString &id,
@@ -3470,7 +3696,6 @@ QString sourceDigest(const QString &path, const QString &expected = QString(),
     return digest;
 }
 
-// Whether the file has this digest; reads it only if that is not known yet.
 bool hasDigest(const QString &path, const QString &sha256, const std::atomic<bool> *stop)
 {
     const SourceStamp stamp = sourceStamp(path);

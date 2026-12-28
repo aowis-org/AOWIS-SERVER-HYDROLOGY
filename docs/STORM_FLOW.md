@@ -88,3 +88,26 @@ one scale. They need no storm.
 - If a window holds too many streams, the smallest are left out.
   `min_upstream_area_km2` in the answer is the limit actually used.
 - In filled hollows and lakes the line shows how the water would cross them when full.
+
+### Waterway index
+
+A terrain never changes after its analysis, so its stream cells are collected once and
+stored beside it, sorted by contributing area. `/waterways` then reads only streams of the
+size that is asked for, instead of all land in the window. The answers are identical.
+
+```http
+POST /waterways/index      builds it: 202, or 200 when it is there
+GET  /waterways/index      "state": not_started, queued, running, completed, failed
+                           (with "error"); "progress" 0 to 1; "size_bytes" when completed
+```
+
+- Every new analysis gets its index at the end. For analyses from before this feature a
+  client asks for it once and can show `progress`. `/status` has `"waterway_index": true`
+  on servers that can do this.
+- Without an index, or with a damaged one, `/waterways` reads the terrain itself. It does
+  the same for streams that drain less than 400 cells: clients ask for those only close up,
+  where the window has few cells, and leaving them out keeps the index small.
+- It takes 16 bytes per stream cell. On two synthetic terrains with 37 and 141 million
+  cells that was 39 MB and 232 MB, 2 to 3 % of what the storm takes in total. It is
+  deleted with the terrain.
+- Files: `waterways-v1.bin` and, written last, `waterways-v1.json` with its SHA-256.

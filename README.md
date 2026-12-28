@@ -390,6 +390,7 @@ Useful GET/POST endpoints after job completion:
 | Static inundation | `POST /rainfall-scenarios/{id}/inundation`, `GET .../inundation/status`, `GET .../inundation/depth?...`, `DELETE .../inundation` |
 | Storm flow | `POST /rainfall-scenarios/{id}/flow`, `GET .../flow`, `GET .../flow/volume?...`, `GET .../flow/speed?...`, `DELETE .../flow` |
 | Waterways for drawing | `GET /waterways?west=...&south=...&east=...&north=...&min_upstream_area_km2=2&tolerance_m=20` |
+| Prepare them for an older analysis | `POST /waterways/index`, then poll `GET /waterways/index` |
 | Coupled simulation | `POST /coupled-simulations`, `GET /coupled-simulations/{id}`, `GET /coupled-simulations/{id}/snapshots?...`, `DELETE /coupled-simulations/{id}` |
 
 Catchment requests traverse the immutable memory-mapped downstream raster;

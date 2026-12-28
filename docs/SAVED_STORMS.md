@@ -178,7 +178,7 @@ space of the server. `GET /v1/storms/{id}/estimate` tells before a calculation:
   or `null`. Starting the calculation then answers 409, before any terrain is fetched.
 - 400 means that the storm has no area.
 
-A calculation needs at least 26 bytes of memory and 56 bytes of disk space per cell. At
+A calculation needs at least 26 bytes of memory and 58 bytes of disk space per cell. At
 30 m, 16 GB of free memory are enough for some 500 million cells or 300,000 km² in
 Central Europe; a coarsening of 3 takes a ninth of the cells. Coarser cells average
 the terrain, so narrow valleys, dams and streets disappear.

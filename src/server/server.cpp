@@ -200,6 +200,7 @@ void Server::setupRoutes()
             {QStringLiteral("catchment_outlines"), true},
             {QStringLiteral("storm_flow"), true},
             {QStringLiteral("waterways"), true},
+            {QStringLiteral("waterway_index"), true},
             {QStringLiteral("authentication_required"), !this->config.api_key.isEmpty()},
             {QStringLiteral("terrain_jobs"), this->service.terrainJobCapacity()},
             {QStringLiteral("map_requests_per_analysis"), this->config.source.max_concurrent_requests}});
@@ -583,6 +584,24 @@ void Server::setupRoutes()
         if (!error.isEmpty())
             return errorResponse(error, statusForError(error, Status::InternalServerError));
         return jsonResponse(result);
+    });
+
+    this->http.route("/v1/jobs/<arg>/waterways/index", HttpRequest::Method::Get, [this](const QString &id)
+    {
+        QString error;
+        const QJsonObject result = this->service.waterwayIndexStatus(id, &error);
+        if (!error.isEmpty())
+            return errorResponse(error, statusForError(error, Status::InternalServerError));
+        return jsonResponse(result);
+    });
+    this->http.route("/v1/jobs/<arg>/waterways/index", HttpRequest::Method::Post, [this](const QString &id)
+    {
+        QString error;
+        const QJsonObject result = this->service.startWaterwayIndex(id, &error);
+        if (!error.isEmpty())
+            return errorResponse(error, statusForError(error, Status::InternalServerError));
+        return jsonResponse(result, result.value(QStringLiteral("state")) == QStringLiteral("completed")
+            ? Status::Ok : Status::Accepted);
     });
 
     this->http.route("/v1/jobs/<arg>/watershed", HttpRequest::Method::Get,
