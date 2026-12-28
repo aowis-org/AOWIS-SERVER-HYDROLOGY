@@ -2088,6 +2088,13 @@ QByteArray AnalysisService::catchment(const QString &id, int x, int y, QString *
 QByteArray AnalysisService::catchmentImpl(const QString &id, int x, int y,
     const std::atomic<bool> *cancel_requested, QString *error) const
 {
+    const std::vector<std::uint8_t> mask = catchmentMask(id, x, y, cancel_requested, error);
+    return QByteArray(reinterpret_cast<const char *>(mask.data()), qsizetype(mask.size()));
+}
+
+std::vector<std::uint8_t> AnalysisService::catchmentMask(const QString &id, int x, int y,
+    const std::atomic<bool> *cancel_requested, QString *error) const
+{
     if (error != nullptr) error->clear();
     const QSharedPointer<Job> item = completedJob(id, error);
     if (!item) return {};
@@ -2144,17 +2151,61 @@ QByteArray AnalysisService::catchmentImpl(const QString &id, int x, int y,
         const uchar *mapped = links.map(0, qint64(cells * 8));
         if (!mapped)
             throw std::runtime_error("Cannot memory-map downstream raster");
-        const std::vector<std::uint8_t> mask = delineateCatchmentWithReader(
+        return delineateCatchmentWithReader(
             item->grid.columns, item->grid.rows, outlet,
             countValue(outlet_bytes.constData()) != 0,
             [mapped](std::uint64_t cell) {
                 return downstreamValue(reinterpret_cast<const char *>(mapped + cell * 8));
             }, cancel_requested);
-        return QByteArray(reinterpret_cast<const char *>(mask.data()), qsizetype(mask.size()));
     }
     catch (const std::exception &ex)
     {
         if (error != nullptr) *error = QString::fromUtf8(ex.what());
+        return {};
+    }
+}
+
+QJsonObject AnalysisService::catchmentOutline(const QString &id, int x, int y,
+    const std::atomic<bool> *cancel_requested, QString *error) const
+{
+    std::vector<std::uint8_t> mask = catchmentMask(id, x, y, cancel_requested, error);
+    if (mask.empty()) return {};
+    const QSharedPointer<Job> item = completedJob(id, error);
+    if (!item) return {};
+    try
+    {
+        const CatchmentOutline outline = outlineCatchment(
+            item->grid, std::move(mask), 10000, cancel_requested);
+        // A ten-millionth of a degree is about a centimetre.
+        const auto rounded = [](double degrees) { return std::round(degrees * 1.0e7) / 1.0e7; };
+        QJsonArray rings;
+        for (const std::vector<GridVertex> &ring : outline.rings)
+        {
+            QJsonArray coordinates;
+            for (const GridVertex &vertex : ring)
+            {
+                const MapCoordinate point = gridVertexWgs84(item->grid.geometry, vertex);
+                coordinates.append(QJsonArray{rounded(point.x), rounded(point.y)});
+            }
+            rings.append(coordinates);
+        }
+        return QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("Feature")},
+            {QStringLiteral("geometry"), QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("Polygon")},
+                {QStringLiteral("coordinates"), rings}}},
+            {QStringLiteral("properties"), QJsonObject{
+                {QStringLiteral("x"), x},
+                {QStringLiteral("y"), y},
+                {QStringLiteral("contributing_cells"), double(outline.contributing_cells)},
+                {QStringLiteral("contributing_area_m2"), outline.contributing_area_m2},
+                {QStringLiteral("touches_domain_boundary"), outline.touches_domain_boundary},
+                {QStringLiteral("tolerance_cells"), outline.tolerance_cells}}}
+        };
+    }
+    catch (const std::exception &ex)
+    {
+        if (error) *error = QString::fromUtf8(ex.what());
         return {};
     }
 }

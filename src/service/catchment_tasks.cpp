@@ -22,6 +22,7 @@ QJsonObject AnalysisService::catchmentTaskJson(const QSharedPointer<CatchmentTas
         {QStringLiteral("y"), task->y},
         {QStringLiteral("state"), task->state},
         {QStringLiteral("error"), task->error},
+        {QStringLiteral("outline"), task->wants_outline},
         {QStringLiteral("result_ready"), task->state == QStringLiteral("completed")}
     };
 }
@@ -60,7 +61,8 @@ void AnalysisService::pruneCatchmentResultsLocked()
     }
 }
 
-QJsonObject AnalysisService::startCatchment(const QString &id, int x, int y, QString *error)
+QJsonObject AnalysisService::startCatchment(const QString &id, int x, int y, QString *error,
+                                            bool outline)
 {
     if (error) error->clear();
     // Validate before reserving a worker slot. A running analysis is not a
@@ -89,6 +91,7 @@ QJsonObject AnalysisService::startCatchment(const QString &id, int x, int y, QSt
     task->analysis_id = id;
     task->x = x;
     task->y = y;
+    task->wants_outline = outline;
     QJsonObject answer;
     {
         QMutexLocker lock(&this->catchment_tasks_mutex);
@@ -140,10 +143,14 @@ void AnalysisService::runCatchmentTask(const QSharedPointer<CatchmentTask> &task
         task->state = QStringLiteral("running");
     }
     QString error;
-    QByteArray mask = catchmentImpl(task->analysis_id, task->x, task->y,
-                                    &task->cancelled, &error);
+    QByteArray mask;
+    QJsonObject outline;
+    if (task->wants_outline)
+        outline = catchmentOutline(task->analysis_id, task->x, task->y, &task->cancelled, &error);
+    else
+        mask = catchmentImpl(task->analysis_id, task->x, task->y, &task->cancelled, &error);
     QString spool_file;
-    if (error.isEmpty() && !task->cancelled.load())
+    if (!task->wants_outline && error.isEmpty() && !task->cancelled.load())
     {
         spool_file = QDir(this->catchment_spool->path()).filePath(task->id + QStringLiteral(".u8"));
         QSaveFile file(spool_file);
@@ -166,6 +173,7 @@ void AnalysisService::runCatchmentTask(const QSharedPointer<CatchmentTask> &task
         {
             task->state = QStringLiteral("completed");
             task->mask_path = spool_file;
+            task->outline = outline;
         }
         if (task->state != QStringLiteral("completed") && !spool_file.isEmpty())
             QFile::remove(spool_file);
@@ -201,6 +209,11 @@ std::shared_ptr<QFile> AnalysisService::catchmentTaskMaskFile(const QString &id,
         if (error) *error = QStringLiteral("Unknown catchment task");
         return {};
     }
+    if (task->wants_outline)
+    {
+        if (error) *error = QStringLiteral("Invalid catchment request: the task has an outline, not a mask");
+        return {};
+    }
     if (task->state != QStringLiteral("completed"))
     {
         if (error) *error = QStringLiteral("Catchment result not ready");
@@ -213,6 +226,30 @@ std::shared_ptr<QFile> AnalysisService::catchmentTaskMaskFile(const QString &id,
         return {};
     }
     return file;
+}
+
+QJsonObject AnalysisService::catchmentTaskOutline(const QString &id,
+    const QString &task_id, QString *error) const
+{
+    if (error) error->clear();
+    QMutexLocker lock(&this->catchment_tasks_mutex);
+    const auto task = this->catchment_tasks.value(task_id);
+    if (!task || task->analysis_id != id)
+    {
+        if (error) *error = QStringLiteral("Unknown catchment task");
+        return {};
+    }
+    if (!task->wants_outline)
+    {
+        if (error) *error = QStringLiteral("Invalid catchment request: the task has a mask, not an outline");
+        return {};
+    }
+    if (task->state != QStringLiteral("completed"))
+    {
+        if (error) *error = QStringLiteral("Catchment result not ready");
+        return {};
+    }
+    return task->outline;
 }
 
 QByteArray AnalysisService::catchmentTaskMask(const QString &id,

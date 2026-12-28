@@ -196,6 +196,7 @@ void Server::setupRoutes()
             {QStringLiteral("max_concurrent_heavy_queries"), this->config.max_concurrent_heavy_queries},
             {QStringLiteral("saved_storms"), true},
             {QStringLiteral("storm_estimates"), true},
+            {QStringLiteral("catchment_outlines"), true},
             {QStringLiteral("authentication_required"), !this->config.api_key.isEmpty()},
             {QStringLiteral("terrain_jobs"), this->service.terrainJobCapacity()},
             {QStringLiteral("map_requests_per_analysis"), this->config.source.max_concurrent_requests}});
@@ -914,10 +915,13 @@ void Server::setupRoutes()
             object.value(QStringLiteral("y")).toDouble() !=
                 double(object.value(QStringLiteral("y")).toInt(-1)))
             return errorResponse(QStringLiteral("Invalid catchment outlet coordinates"), Status::BadRequest);
+        const QJsonValue outline = object.value(QStringLiteral("outline"));
+        if (!outline.isUndefined() && !outline.isBool())
+            return errorResponse(QStringLiteral("Invalid catchment outline choice"), Status::BadRequest);
         QString error;
         const QJsonObject result = this->service.startCatchment(
             id, object.value(QStringLiteral("x")).toInt(),
-            object.value(QStringLiteral("y")).toInt(), &error);
+            object.value(QStringLiteral("y")).toInt(), &error, outline.toBool());
         if (!error.isEmpty())
             return errorResponse(error, statusForError(error, Status::BadRequest));
         return jsonResponse(result, Status::Accepted);
@@ -942,6 +946,17 @@ void Server::setupRoutes()
         if (!source)
             return errorResponse(error, statusForError(error, Status::InternalServerError));
         return HttpResponse(QByteArrayLiteral("application/vnd.aowis.catchment-u8"), source);
+    });
+
+    this->http.route("/v1/jobs/<arg>/catchment-tasks/<arg>/outline",
+                     HttpRequest::Method::Get,
+                     [this](const QString &id, const QString &task_id)
+    {
+        QString error;
+        const QJsonObject outline = this->service.catchmentTaskOutline(id, task_id, &error);
+        if (!error.isEmpty())
+            return errorResponse(error, statusForError(error, Status::InternalServerError));
+        return jsonResponse(outline);
     });
 
     this->http.route("/v1/jobs/<arg>/catchment-tasks/<arg>",

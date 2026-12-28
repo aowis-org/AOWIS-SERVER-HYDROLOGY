@@ -5,6 +5,7 @@
 
 #include <aowis/hydrology/analysis.h>
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -32,10 +33,126 @@ GeographicRing ring(double x0, double y0, double x1, double y1)
 {
     return {{x0,y0},{x1,y0},{x1,y1},{x0,y1},{x0,y0}};
 }
+
+double ringArea(const std::vector<GridVertex> &ring)
+{
+    double doubled = 0.0;
+    for (std::size_t index = 1; index < ring.size(); ++index)
+        doubled += double(ring[index - 1].x) * ring[index].y - double(ring[index].x) * ring[index - 1].y;
+    return doubled * 0.5;
+}
+
+double enclosedArea(const CatchmentOutline &outline)
+{
+    double area = 0.0;
+    for (const std::vector<GridVertex> &ring : outline.rings)
+    {
+        assert(ring.size() >= 4);
+        assert(ring.front().x == ring.back().x && ring.front().y == ring.back().y);
+        area += ringArea(ring);
+    }
+    return area;
+}
+
+// The cells connected with the first one, also over corners, like the cells of
+// a real catchment are.
+void checkOutlineOfFirstPart(const ElevationGrid &surface, const std::vector<std::uint8_t> &mask)
+{
+    std::vector<std::uint8_t> part(mask.size(), 0);
+    std::size_t first = 0;
+    while (mask[first] == 0) ++first;
+    std::vector<std::size_t> open = {first};
+    part[first] = 1;
+    while (!open.empty())
+    {
+        const std::size_t cell = open.back();
+        open.pop_back();
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const int x = int(cell % surface.columns) + dx;
+                const int y = int(cell / surface.columns) + dy;
+                if (x < 0 || y < 0 || x >= int(surface.columns) || y >= int(surface.rows)) continue;
+                const std::size_t next = std::size_t(y) * surface.columns + std::size_t(x);
+                if (mask[next] == 0 || part[next] != 0) continue;
+                part[next] = 1;
+                open.push_back(next);
+            }
+    }
+    const WatershedBoundary exact = polygonizeCatchment(surface, part);
+    const CatchmentOutline outline = outlineCatchment(surface, part);
+    assert(outline.tolerance_cells == 0.0);
+    assert(ringArea(outline.rings.front()) > 0.0);
+    assert(enclosedArea(outline) == double(exact.contributing_cells));
+    assert(outline.contributing_cells == exact.contributing_cells);
+    assert(std::abs(outline.contributing_area_m2 - exact.contributing_area_m2) < 0.01);
+    assert(outline.touches_domain_boundary == exact.touches_domain_boundary);
+}
+
+// A disc with a ragged edge and a hole on a grid that needs simplifying.
+void checkSimplifiedOutline()
+{
+    ElevationGrid surface = grid();
+    surface.columns = surface.rows = 1500;
+    std::vector<std::uint8_t> mask(1500 * 1500, 0);
+    double cells = 0.0;
+    for (int y = 0; y < 1500; ++y)
+        for (int x = 0; x < 1500; ++x)
+        {
+            const double radius = std::hypot(x - 750, y - 750);
+            const double edge = 650.0 + 6.0 * std::sin(40.0 * std::atan2(y - 750, x - 750));
+            const bool inside = radius < edge && radius > 100.0;
+            mask[std::size_t(y) * 1500 + std::size_t(x)] = inside ? 1 : 0;
+            cells += inside ? 1.0 : 0.0;
+        }
+    const CatchmentOutline outline = outlineCatchment(surface, mask, 300);
+    std::size_t vertices = 0;
+    for (const std::vector<GridVertex> &ring : outline.rings) vertices += ring.size();
+    assert(vertices <= 300);
+    assert(outline.rings.size() == 2);
+    assert(outline.tolerance_cells > 0.0 && outline.tolerance_cells < 20.0);
+    assert(double(outline.contributing_cells) == cells);
+    assert(!outline.touches_domain_boundary);
+    assert(std::abs(enclosedArea(outline) - cells) < cells * 0.02);
+    for (const GridVertex &vertex : outline.rings.front())
+    {
+        const double radius = std::hypot(vertex.x - 750.0, vertex.y - 750.0);
+        assert(radius > 640.0 && radius < 660.0);
+    }
+    // Exact when the budget allows it.
+    const CatchmentOutline exact = outlineCatchment(surface, mask, 1000000);
+    assert(exact.tolerance_cells == 0.0 && enclosedArea(exact) == cells);
+
+    std::atomic<bool> cancelled {true};
+    bool stopped = false;
+    try { (void)outlineCatchment(surface, mask, 300, &cancelled); }
+    catch (const std::runtime_error &) { stopped = true; }
+    assert(stopped);
+
+    // A straight channel cannot collapse into a line.
+    mask.assign(mask.size(), 0);
+    for (int index = 10; index < 1400; ++index)
+        mask[std::size_t(index) * 1500 + std::size_t(index)] = 1;
+    const CatchmentOutline channel = outlineCatchment(surface, mask, 16);
+    assert(channel.rings.size() == 1 && channel.rings.front().size() >= 4);
+
+    // Not a catchment: two parts, or nothing.
+    mask.assign(mask.size(), 0);
+    bool rejected = false;
+    try { (void)outlineCatchment(surface, mask); }
+    catch (const std::invalid_argument &) { rejected = true; }
+    assert(rejected);
+    mask[5] = mask[9] = 1;
+    rejected = false;
+    try { (void)outlineCatchment(surface, mask); }
+    catch (const std::invalid_argument &) { rejected = true; }
+    assert(rejected);
+}
 }
 
 int main()
 {
+    checkSimplifiedOutline();
     const ElevationGrid surface = grid();
     std::vector<std::uint8_t> mask(36, 0);
     mask[14] = mask[15] = mask[20] = mask[21] = 1;
@@ -97,6 +214,9 @@ int main()
             expected += value;
         }
         if (expected == 0) { mask[0] = 1; expected = 1; }
+        // Against the exact polygons: same extent, and the drawn rings
+        // enclose exactly the cells of every connected part.
+        checkOutlineOfFirstPart(surface, mask);
         const WatershedBoundary random_boundary = polygonizeCatchment(surface, mask);
         assert(random_boundary.contributing_cells == expected);
         assert(!random_boundary.polygons.empty());

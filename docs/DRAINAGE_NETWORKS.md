@@ -144,6 +144,34 @@ catchment includes a cell at the computational domain edge: incoming
 upstream terrain may be missing. Even an interior result remains sensitive
 to DEM quality, artificial conditioning and uncertain surface connectivity.
 
+### Outline of a large catchment
+
+`/watershed` returns the exact boundary, refuses more than 100,000 boundary edges
+and answers only when it is done. To draw a catchment of any size, ask for its
+outline as a [catchment task](INTEGRATION.md):
+
+```http
+POST   /v1/jobs/{job_id}/catchment-tasks                    {"x": 100, "y": 100, "outline": true}
+GET    /v1/jobs/{job_id}/catchment-tasks/{task_id}          until "state" is "completed"
+GET    /v1/jobs/{job_id}/catchment-tasks/{task_id}/outline
+DELETE /v1/jobs/{job_id}/catchment-tasks/{task_id}          to give up
+```
+
+The result is a GeoJSON `Feature` with one `Polygon` in WGS84 and at most about 10,000
+vertices. Its properties are `x`, `y`, `contributing_cells`, `contributing_area_m2`,
+`touches_domain_boundary` and `tolerance_cells`.
+
+- `tolerance_cells` is 0 for the exact cell-edge boundary. Longer boundaries are
+  simplified: no part of the exact boundary is farther from the line than this many cells,
+  and smaller holes are left out. Cell count and area always count every cell.
+- Cells that meet only at a corner belong to the same ring, because D8 water crosses
+  corners. The ring can touch itself there, and a simplified ring can cross itself
+  slightly. It is meant for drawing; use `/watershed` for exact geometry.
+- `touches_domain_boundary` is true when a cell of the catchment lies at the edge of the
+  calculated terrain. More land may then drain to the outlet from outside.
+- The mask of such a task cannot be read, nor the outline of a mask task (400).
+- `/status` has `"catchment_outlines": true` on servers with this feature.
+
 For `affected-network`, all source cells within the supplied geographic
 polygon are followed downstream to a sink or the analysis boundary. The
 output is a GeoJSON FeatureCollection of **thresholded channel** portions of

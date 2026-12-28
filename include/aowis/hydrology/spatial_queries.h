@@ -3,6 +3,8 @@
 
 #include <aowis/hydrology/flow_network.h>
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -36,6 +38,29 @@ struct WatershedBoundary
 WatershedBoundary polygonizeCatchment(const ElevationGrid &grid,
     const std::vector<std::uint8_t> &catchment_mask,
     std::uint64_t maximum_boundary_edges = 100000);
+
+// The boundary of one catchment for drawing it, at any grid size.
+struct CatchmentOutline
+{
+    // The exterior ring, followed by holes. Vertices lie on DEM cell edges;
+    // all rings close explicitly. A ring can touch itself where cells meet
+    // only at a corner, and cross itself slightly once it is simplified.
+    std::vector<std::vector<GridVertex>> rings;
+    // How far the drawn line may be from the exact boundary, in cells. Zero
+    // is exact. Holes too small to be seen at this accuracy are left out.
+    double tolerance_cells = 0.0;
+    std::uint64_t contributing_cells = 0;
+    double contributing_area_m2 = 0.0;
+    bool touches_domain_boundary = false;
+};
+
+// Follows the boundary of a mask from delineateCatchment(), whose cells all
+// touch each other at least at a corner. Needs no memory per boundary edge
+// and simplifies only what exceeds maximum_vertices (at least 16).
+CatchmentOutline outlineCatchment(const ElevationGrid &grid,
+    std::vector<std::uint8_t> catchment_mask,
+    std::size_t maximum_vertices = 10000,
+    const std::atomic<bool> *cancel_requested = nullptr);
 
 // Coordinates are WGS84 longitude/latitude. Polygons may contain holes;
 // their input rings do not need a particular winding order.

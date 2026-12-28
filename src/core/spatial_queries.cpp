@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
@@ -246,6 +247,216 @@ WatershedBoundary polygonizeCatchment(const ElevationGrid &grid,
         boundary.polygons[containing].rings.push_back(std::move(hole.vertices));
     }
     return boundary;
+}
+
+namespace
+{
+constexpr std::uint8_t CatchmentCell = 1;
+// The top edge of this cell belongs to a ring that was followed already.
+constexpr std::uint8_t TopEdgeFollowed = 2;
+
+// Follows the ring that contains the top edge of a cell, clockwise around
+// catchment cells. Returns its corners without repeating the first one.
+std::vector<GridVertex> followRing(std::vector<std::uint8_t> *mask, std::uint32_t columns,
+                                   std::uint32_t rows, const GridVertex &start,
+                                   const std::function<void()> &checkCancellation)
+{
+    const auto inside = [mask, columns, rows](std::int64_t x, std::int64_t y)
+    {
+        return x >= 0 && y >= 0 && x < columns && y < rows &&
+            ((*mask)[std::size_t(std::uint64_t(y) * columns + std::uint64_t(x))] & CatchmentCell) != 0;
+    };
+    // East, south, west, north. The two cells ahead of a vertex, relative to
+    // the cell at its lower right.
+    constexpr std::array<int, 4> step_x = {1, 0, -1, 0};
+    constexpr std::array<int, 4> step_y = {0, 1, 0, -1};
+    constexpr std::array<int, 4> left_x = {0, 0, -1, -1};
+    constexpr std::array<int, 4> left_y = {-1, 0, 0, -1};
+    constexpr std::array<int, 4> right_x = {0, -1, -1, 0};
+    constexpr std::array<int, 4> right_y = {0, 0, -1, -1};
+    std::vector<GridVertex> ring;
+    std::int64_t x = start.x;
+    std::int64_t y = start.y;
+    std::size_t direction = 0;
+    std::uint64_t steps = 0;
+    do
+    {
+        if ((++steps & 0xFFFFU) == 0) checkCancellation();
+        if (direction == 0)
+            (*mask)[std::size_t(std::uint64_t(y) * columns + std::uint64_t(x))] |= TopEdgeFollowed;
+        x += step_x[direction];
+        y += step_y[direction];
+        std::size_t next = direction;
+        // Left first: water crosses corners, so diagonal cells are connected.
+        if (inside(x + left_x[direction], y + left_y[direction]))
+            next = (direction + 3) % 4;
+        else if (!inside(x + right_x[direction], y + right_y[direction]))
+            next = (direction + 1) % 4;
+        if (next != direction)
+            ring.push_back({std::uint32_t(x), std::uint32_t(y)});
+        direction = next;
+    }
+    while (x != start.x || y != start.y || direction != 0);
+    return ring;
+}
+
+double squaredDistance(const GridVertex &point, const GridVertex &a, const GridVertex &b)
+{
+    const double dx = double(b.x) - a.x;
+    const double dy = double(b.y) - a.y;
+    const double px = double(point.x) - a.x;
+    const double py = double(point.y) - a.y;
+    const double length = dx * dx + dy * dy;
+    const double t = length > 0.0 ? std::clamp((px * dx + py * dy) / length, 0.0, 1.0) : 0.0;
+    const double ex = px - t * dx;
+    const double ey = py - t * dy;
+    return ex * ex + ey * ey;
+}
+
+// Douglas-Peucker on a ring; keeps at least three corners.
+std::vector<GridVertex> simplifiedRing(const std::vector<GridVertex> &ring, double tolerance,
+                                       const std::function<void()> &checkCancellation)
+{
+    const std::size_t count = ring.size();
+    if (count <= 4) return ring;
+    std::vector<bool> kept(count, false);
+    // The index of the first vertex again is count.
+    const auto farthest = [&ring, count](std::size_t first, std::size_t last, double *distance)
+    {
+        std::size_t result = first;
+        *distance = -1.0;
+        for (std::size_t index = first + 1; index < last; ++index)
+        {
+            const double candidate = squaredDistance(ring[index], ring[first], ring[last % count]);
+            if (candidate <= *distance) continue;
+            *distance = candidate;
+            result = index;
+        }
+        return result;
+    };
+    double ignored = 0.0;
+    const std::size_t opposite = farthest(0, count, &ignored);
+    kept[0] = true;
+    kept[opposite] = true;
+    double before = 0.0;
+    double after = 0.0;
+    const std::size_t third_before = farthest(0, opposite, &before);
+    const std::size_t third_after = farthest(opposite, count, &after);
+    const std::size_t third = before > after ? third_before : third_after;
+    kept[third] = true;
+    std::array<std::size_t, 4> corners = {0, opposite, third, count};
+    std::sort(corners.begin(), corners.end());
+    std::vector<std::pair<std::size_t, std::size_t>> pending;
+    for (std::size_t index = 0; index + 1 < corners.size(); ++index)
+        pending.push_back({corners[index], corners[index + 1]});
+    while (!pending.empty())
+    {
+        const std::pair<std::size_t, std::size_t> part = pending.back();
+        pending.pop_back();
+        if (part.second - part.first < 2) continue;
+        if (part.second - part.first > 0xFFFFU) checkCancellation();
+        double distance = 0.0;
+        const std::size_t split = farthest(part.first, part.second, &distance);
+        if (distance <= tolerance * tolerance) continue;
+        kept[split] = true;
+        pending.push_back({part.first, split});
+        pending.push_back({split, part.second});
+    }
+    std::vector<GridVertex> result;
+    for (std::size_t index = 0; index < count; ++index)
+        if (kept[index]) result.push_back(ring[index]);
+    return result;
+}
+
+long double openRingArea(const std::vector<GridVertex> &ring)
+{
+    const GridVertex &last = ring.back();
+    const GridVertex &first = ring.front();
+    return signedArea(ring) + (static_cast<long double>(last.x) * first.y -
+                               static_cast<long double>(first.x) * last.y) / 2.0L;
+}
+}
+
+CatchmentOutline outlineCatchment(const ElevationGrid &grid, std::vector<std::uint8_t> mask,
+                                  std::size_t maximum_vertices,
+                                  const std::atomic<bool> *cancel_requested)
+{
+    validateRasterGeometry(grid.geometry, grid.columns, grid.rows);
+    if (mask.size() != std::uint64_t(grid.columns) * grid.rows || maximum_vertices < 16)
+        throw std::invalid_argument("Invalid catchment mask or outline budget");
+    const std::function<void()> checkCancellation = [cancel_requested]
+    {
+        if (cancel_requested != nullptr && cancel_requested->load())
+            throw std::runtime_error("Catchment task canceled");
+    };
+    CatchmentOutline outline;
+    std::vector<GridVertex> exterior;
+    struct Hole { double cells = 0.0; std::vector<GridVertex> ring; };
+    std::vector<Hole> holes;
+    for (std::uint32_t y = 0; y < grid.rows; ++y)
+    {
+        if ((y & 255U) == 0) checkCancellation();
+        const std::uint64_t row = std::uint64_t(y) * grid.columns;
+        std::uint64_t row_cells = 0;
+        for (std::uint32_t x = 0; x < grid.columns; ++x)
+        {
+            const std::uint8_t cell = mask[std::size_t(row + x)];
+            if ((cell & CatchmentCell) == 0) continue;
+            ++row_cells;
+            const bool top_edge = y == 0 ||
+                (mask[std::size_t(row + x - grid.columns)] & CatchmentCell) == 0;
+            if (!top_edge || (cell & TopEdgeFollowed) != 0) continue;
+            std::vector<GridVertex> ring =
+                followRing(&mask, grid.columns, grid.rows, {x, y}, checkCancellation);
+            const double area = double(openRingArea(ring));
+            if (area < 0.0)
+                holes.push_back({-area, std::move(ring)});
+            else if (exterior.empty())
+                exterior = std::move(ring);
+            else
+                throw std::invalid_argument("Invalid catchment mask with separate parts");
+        }
+        if (row_cells == 0) continue;
+        outline.contributing_cells += row_cells;
+        outline.contributing_area_m2 += double(row_cells) *
+            rasterRowCellAreaM2(grid.geometry, grid.columns, y);
+        outline.touches_domain_boundary = outline.touches_domain_boundary || y == 0 ||
+            y + 1 == grid.rows || (mask[std::size_t(row)] & CatchmentCell) != 0 ||
+            (mask[std::size_t(row + grid.columns - 1)] & CatchmentCell) != 0;
+    }
+    if (exterior.empty())
+        throw std::invalid_argument("Catchment mask is empty");
+    std::sort(holes.begin(), holes.end(), [](const Hole &a, const Hole &b)
+    {
+        return a.cells > b.cells;
+    });
+
+    // A staircase along a diagonal is 0.71 cells wide.
+    for (double tolerance = 0.0;; tolerance = tolerance == 0.0 ? 0.75 : tolerance * 1.5)
+    {
+        outline.rings.clear();
+        std::size_t vertices = 0;
+        const auto add = [&](const std::vector<GridVertex> &ring)
+        {
+            std::vector<GridVertex> drawn = tolerance == 0.0
+                ? ring : simplifiedRing(ring, tolerance, checkCancellation);
+            drawn.push_back(drawn.front());
+            vertices += drawn.size();
+            outline.rings.push_back(std::move(drawn));
+        };
+        if (tolerance > 0.0 || exterior.size() < maximum_vertices)
+            add(exterior);
+        else
+            continue;
+        for (const Hole &hole : holes)
+        {
+            if (vertices > maximum_vertices ||
+                hole.cells < 16.0 * tolerance * tolerance) break;
+            add(hole.ring);
+        }
+        outline.tolerance_cells = tolerance;
+        if (vertices <= maximum_vertices) return outline;
+    }
 }
 
 namespace

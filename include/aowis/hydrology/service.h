@@ -137,7 +137,9 @@ public:
     // Heavy full-grid catchments can be requested without occupying an HTTP
     // handler. Task state/masks are transient; masks are spooled to disk and
     // the bounded task cache is discarded when this service stops.
-    QJsonObject startCatchment(const QString &id, int x, int y, QString *error);
+    // With outline, the result is catchmentTaskOutline() instead of a mask.
+    QJsonObject startCatchment(const QString &id, int x, int y, QString *error,
+                               bool outline = false);
     QJsonObject catchmentTask(const QString &id, const QString &task_id,
                               QString *error) const;
     QByteArray catchmentTaskMask(const QString &id, const QString &task_id,
@@ -146,6 +148,11 @@ public:
     // retain the file descriptor across task eviction without holding the lock.
     std::shared_ptr<QFile> catchmentTaskMaskFile(const QString &id,
         const QString &task_id, QString *error) const;
+    // The boundary for drawing it, as a GeoJSON Feature; see
+    // docs/DRAINAGE_NETWORKS.md. Unlike watershedBoundary() it is bounded in
+    // size for every grid, and simplified where that requires it.
+    QJsonObject catchmentTaskOutline(const QString &id, const QString &task_id,
+                                     QString *error) const;
     bool cancelCatchmentTask(const QString &id, const QString &task_id,
                              QString *error);
 
@@ -284,6 +291,8 @@ private:
         QString state = QStringLiteral("queued");
         QString error;
         QString mask_path;
+        bool wants_outline = false;
+        QJsonObject outline;
         std::atomic<bool> cancelled {false};
     };
     struct RedistributionTask;
@@ -303,6 +312,13 @@ private:
     QByteArray catchmentImpl(const QString &id, int x, int y,
                              const std::atomic<bool> *cancel_requested,
                              QString *error) const;
+    // One byte per cell; empty after an error.
+    std::vector<std::uint8_t> catchmentMask(const QString &id, int x, int y,
+                                            const std::atomic<bool> *cancel_requested,
+                                            QString *error) const;
+    QJsonObject catchmentOutline(const QString &id, int x, int y,
+                                 const std::atomic<bool> *cancel_requested,
+                                 QString *error) const;
     void scheduleCatchmentTasks();
     void runCatchmentTask(const QSharedPointer<CatchmentTask> &task);
     QJsonObject catchmentTaskJson(const QSharedPointer<CatchmentTask> &task) const;

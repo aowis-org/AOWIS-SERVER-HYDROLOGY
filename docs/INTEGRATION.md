@@ -145,7 +145,8 @@ result formats.
   catchment request receives HTTP 429 rather than allocating another graph. The legacy synchronous
   `GET /catchment` remains compatible for existing clients; asynchronous
   requests are recommended for large grids. Catchment status and masks are not
-  persisted across restarts.
+  persisted across restarts. With `"outline": true` the task yields a drawable
+  outline instead of a mask, see [drainage networks](DRAINAGE_NETWORKS.md).
 - Rainfall scenario creation also has an opt-in async task API with at most
   two calculation workers and eight queued/running tasks; legacy synchronous
   scenario creation remains supported. Scenario-count admission is atomic for

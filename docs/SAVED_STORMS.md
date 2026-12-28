@@ -203,6 +203,8 @@ GET /v1/jobs/{job_id}/rainfall-scenarios/{scenario_id}/inundation/depth?...
   rows. Upstream area, runoff and water depth are the maximum of the block; the other
   rasters have the value of its middle cell. Downstream links stay cell numbers of the
   full grid.
+- What drains to a cell: `POST /v1/jobs/{job_id}/catchment-tasks` with
+  `"outline": true`, see [drainage networks](DRAINAGE_NETWORKS.md).
 - `depth_available: false` is a valid outcome of the model (unresolved partial
   merge). It must not be shown as zero depth.
 - After a restart the server first verifies saved terrain. Until

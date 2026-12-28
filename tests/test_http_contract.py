@@ -508,6 +508,37 @@ class HttpContractTests(unittest.TestCase):
         self.assertEqual(self.expect_json(202, "DELETE", catchment_task_path)["state"],
                          "completed")
         self.expect_json(404, "GET", catchment_path + "/unknown")
+        self.expect_json(400, "GET", catchment_task_path + "/outline")
+
+        # The same catchment as a line to draw. From (0, 0), the highest cell,
+        # nothing else drains; the lowest corner collects the last column or row.
+        self.assertTrue(self.expect_json(200, "GET", "/status")["catchment_outlines"])
+        self.expect_json(400, "POST", catchment_path, {"x": 0, "y": 0, "outline": 1})
+        outlet = {"x": columns - 1, "y": rows - 1, "outline": True}
+        outline_task = self.expect_json(202, "POST", catchment_path, outlet)
+        self.assertTrue(outline_task["outline"])
+        outline_path = catchment_path + "/" + outline_task["task_id"]
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if self.expect_json(200, "GET", outline_path)["state"] == "completed":
+                break
+            time.sleep(0.025)
+        outline = self.expect_json(200, "GET", outline_path + "/outline")
+        exact = self.expect_json(200, "GET",
+            f"/v1/jobs/{first['id']}/watershed?x={columns - 1}&y={rows - 1}")
+        self.assertEqual(outline["geometry"]["type"], "Polygon")
+        for name in ("contributing_cells", "contributing_area_m2", "touches_domain_boundary"):
+            self.assertEqual(outline["properties"][name], exact["properties"][name])
+        self.assertTrue(outline["properties"]["touches_domain_boundary"])
+        self.assertEqual(outline["properties"]["tolerance_cells"], 0)
+        exact_corners = [corner for polygon in exact["geometry"]["coordinates"]
+                         for ring in polygon for corner in ring]
+        for corner in outline["geometry"]["coordinates"][0]:
+            self.assertTrue(any(abs(corner[0] - other[0]) < 1e-6 and
+                                abs(corner[1] - other[1]) < 1e-6
+                                for other in exact_corners), corner)
+        self.expect_json(400, "GET", outline_path + "/mask")
+        self.expect_json(404, "GET", catchment_path + "/unknown/outline")
 
         # A second independently computed job must give identical binary
         # products: no UUIDs, timing data or floating JSON key order involved.
