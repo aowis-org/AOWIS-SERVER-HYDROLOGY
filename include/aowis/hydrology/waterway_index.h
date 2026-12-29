@@ -1,6 +1,7 @@
 #ifndef AOWIS_HYDROLOGY_WATERWAY_INDEX_H
 #define AOWIS_HYDROLOGY_WATERWAY_INDEX_H
 
+#include <aowis/hydrology/cell_storage.h>
 #include <aowis/hydrology/waterways.h>
 
 #include <array>
@@ -37,7 +38,7 @@ struct WaterwayIndexData
 {
     WaterwayIndexLayout layout;
     // To be stored one after the other.
-    std::vector<std::vector<StoredWaterwayCell>> blocks;
+    std::vector<CellVector<StoredWaterwayCell>> blocks;
 };
 
 // A stored index: its layout and layout.cells() * 16 bytes.
@@ -60,7 +61,8 @@ WaterwayIndexData buildWaterwayIndex(const RasterGeometry &geometry,
                                      const DownstreamReader &downstream,
                                      const UpstreamAreaReader &upstream_area,
                                      const std::function<void(double)> &progress = {},
-                                     const std::atomic<bool> *cancel_requested = nullptr);
+                                     const std::atomic<bool> *cancel_requested = nullptr,
+                                     const CellStoragePointer &storage = nullptr);
 
 // The same result as from the whole terrain. The request must not ask for
 // smaller streams than the index has.

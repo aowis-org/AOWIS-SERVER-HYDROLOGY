@@ -76,9 +76,9 @@ double requiredMemoryBytes(std::uint64_t cells)
     return FixedMemoryBytes + MemoryBytesPerCell * double(cells);
 }
 
-double requiredDiskBytes(std::uint64_t cells)
+double requiredDiskBytes(std::uint64_t cells, bool in_chunks)
 {
-    return DiskBytesPerCell * double(cells);
+    return (in_chunks ? ChunksDiskBytesPerCell : DiskBytesPerCell) * double(cells);
 }
 
 double availableMemoryBytes()

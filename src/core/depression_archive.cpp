@@ -17,7 +17,7 @@ constexpr std::uint64_t TrailerBytes = 8;
 constexpr std::uint64_t FnvOffset = 14695981039346656037ULL;
 constexpr std::uint64_t FnvPrime = 1099511628211ULL;
 
-std::uint64_t hashBytes(const std::vector<std::uint8_t> &bytes, std::size_t end)
+std::uint64_t hashBytes(std::span<const std::uint8_t> bytes, std::size_t end)
 {
     std::uint64_t hash = FnvOffset;
     for (std::size_t index = 0; index < end; ++index)
@@ -28,13 +28,13 @@ std::uint64_t hashBytes(const std::vector<std::uint8_t> &bytes, std::size_t end)
     return hash;
 }
 
-void appendUnsigned(std::vector<std::uint8_t> &out, std::uint64_t value, unsigned bytes)
+void appendUnsigned(CellVector<std::uint8_t> &out, std::uint64_t value, unsigned bytes)
 {
     for (unsigned index = 0; index < bytes; ++index)
         out.push_back(std::uint8_t(value >> (index * 8)));
 }
 
-void appendDouble(std::vector<std::uint8_t> &out, double value)
+void appendDouble(CellVector<std::uint8_t> &out, double value)
 {
     std::uint64_t bits = 0;
     static_assert(sizeof(bits) == sizeof(value));
@@ -42,7 +42,7 @@ void appendDouble(std::vector<std::uint8_t> &out, double value)
     appendUnsigned(out, bits, 8);
 }
 
-std::uint64_t readUnsigned(const std::vector<std::uint8_t> &source,
+std::uint64_t readUnsigned(std::span<const std::uint8_t> source,
                            std::size_t *cursor, unsigned bytes)
 {
     if (*cursor > source.size() || source.size() - *cursor < bytes)
@@ -53,7 +53,7 @@ std::uint64_t readUnsigned(const std::vector<std::uint8_t> &source,
     return value;
 }
 
-double readDouble(const std::vector<std::uint8_t> &source, std::size_t *cursor)
+double readDouble(std::span<const std::uint8_t> source, std::size_t *cursor)
 {
     const std::uint64_t bits = readUnsigned(source, cursor, 8);
     double value = 0.0;
@@ -93,12 +93,13 @@ void validate(const DepressionHierarchy &hierarchy)
 }
 }
 
-std::vector<std::uint8_t> encodeDepressionHierarchy(const DepressionHierarchy &hierarchy)
+CellVector<std::uint8_t> encodeDepressionHierarchy(const DepressionHierarchy &hierarchy,
+                                                   const CellStoragePointer &storage)
 {
     validate(hierarchy);
     if (hierarchy.basins.size() > (std::numeric_limits<std::size_t>::max() - HeaderBytes - TrailerBytes) / BasinBytes)
         throw std::length_error("Depression hierarchy is too large to encode");
-    std::vector<std::uint8_t> bytes;
+    CellVector<std::uint8_t> bytes(storage);
     bytes.reserve(std::size_t(HeaderBytes + BasinBytes * hierarchy.basins.size() + TrailerBytes));
     bytes.insert(bytes.end(), Magic, Magic + 8);
     appendUnsigned(bytes, hierarchy.columns, 4);
@@ -124,15 +125,17 @@ std::vector<std::uint8_t> encodeDepressionHierarchy(const DepressionHierarchy &h
     return bytes;
 }
 
-DepressionHierarchy decodeDepressionHierarchy(const std::vector<std::uint8_t> &bytes,
+DepressionHierarchy decodeDepressionHierarchy(std::span<const std::uint8_t> bytes,
                                               std::uint32_t expected_columns,
-                                              std::uint32_t expected_rows)
+                                              std::uint32_t expected_rows,
+                                              const CellStoragePointer &storage)
 {
     if (bytes.size() < HeaderBytes + TrailerBytes ||
         std::memcmp(bytes.data(), Magic, 8) != 0)
         throw std::invalid_argument("Unrecognized depression hierarchy archive");
     std::size_t cursor = 8;
     DepressionHierarchy hierarchy;
+    hierarchy.basins = CellVector<DepressionBasin>(storage);
     hierarchy.columns = std::uint32_t(readUnsigned(bytes, &cursor, 4));
     hierarchy.rows = std::uint32_t(readUnsigned(bytes, &cursor, 4));
     hierarchy.valid_cells = readUnsigned(bytes, &cursor, 8);

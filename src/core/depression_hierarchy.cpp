@@ -1,5 +1,7 @@
 #include <aowis/hydrology/depression_hierarchy.h>
 
+#include "parallel.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -138,6 +140,15 @@ public:
         double relative_height_area = 0.0;
     };
 
+    Ponds() = default;
+    // Dry ponds with the numbers 0 to count - 1, for start().
+    Ponds(std::uint64_t count, const CellStoragePointer &storage) : components(storage)
+    {
+        this->components.resize(std::size_t(count));
+        for (std::uint64_t id = 0; id < count; ++id) at(std::uint32_t(id)).root = std::uint32_t(id);
+    }
+    void start(std::uint32_t id, double height) { at(id).minimum_height = height; }
+
     std::uint32_t create(double height)
     {
         const std::uint32_t id = std::uint32_t(this->components.size());
@@ -187,7 +198,7 @@ public:
     }
 
 private:
-    std::vector<Component> components;
+    CellVector<Component> components;
 };
 
 // When the component first reaches its saddle, only cells BELOW the saddle
@@ -208,6 +219,77 @@ void finishBasin(DepressionHierarchy &result, const Ponds::Component &pond,
         (saddle - pond.minimum_height) * pond.area - pond.relative_height_area);
     basin.area_below_spill_m2 = pond.area;
     basin.cells_below_spill = pond.cells;
+}
+
+// The water level reaches a plateau: the ponds beside it become one, which may
+// finish basins and begin a new one. Returns that pond. closed is a work space.
+std::uint32_t rise(DepressionHierarchy &result, Ponds &ponds, std::vector<std::uint32_t> &neighbours,
+                   std::vector<std::uint32_t> &closed, std::uint64_t first_cell, double height,
+                   bool open, std::uint64_t cells, double area)
+{
+    std::sort(neighbours.begin(), neighbours.end());
+    neighbours.erase(std::unique(neighbours.begin(), neighbours.end()), neighbours.end());
+    closed.clear();
+    for (const std::uint32_t pond : neighbours)
+    {
+        if (ponds.at(pond).open) open = true;
+        else if (ponds.at(pond).basin >= 0) closed.push_back(pond);
+    }
+
+    std::int64_t next_basin = -1;
+    if (open)
+    {
+        for (const std::uint32_t pond : closed)
+            finishBasin(result, ponds.at(pond), height, first_cell, true, -1);
+    }
+    else if (closed.size() >= 2)
+    {
+        // Children in ascending order, like in a decoded archive.
+        std::sort(closed.begin(), closed.end(), [&ponds](std::uint32_t left, std::uint32_t right)
+        {
+            return ponds.at(left).basin < ponds.at(right).basin;
+        });
+        next_basin = std::int64_t(result.basins.size());
+        DepressionBasin parent;
+        parent.index = std::uint64_t(next_basin);
+        parent.spill_cell = first_cell;
+        parent.formation_elevation_m = height;
+        parent.minimum_elevation_m = std::numeric_limits<double>::infinity();
+        for (const std::uint32_t pond : closed)
+        {
+            const std::uint64_t child_id = std::uint64_t(ponds.at(pond).basin);
+            const DepressionBasin &child = result.basins[std::size_t(child_id)];
+            if (child.minimum_elevation_m < parent.minimum_elevation_m)
+            {
+                parent.minimum_elevation_m = child.minimum_elevation_m;
+                parent.minimum_cell = child.minimum_cell;
+            }
+            parent.child_indices.push_back(child_id);
+            finishBasin(result, ponds.at(pond), height, first_cell, false, next_basin);
+        }
+        result.basins.push_back(std::move(parent));
+    }
+    else if (closed.size() == 1)
+        next_basin = ponds.at(closed.front()).basin;
+    else
+    {
+        // Newly appearing isolated flat plateau: local minimum.
+        next_basin = std::int64_t(result.basins.size());
+        DepressionBasin leaf;
+        leaf.index = std::uint64_t(next_basin);
+        leaf.minimum_cell = first_cell;
+        leaf.minimum_elevation_m = height;
+        leaf.formation_elevation_m = height;
+        leaf.spill_cell = first_cell;
+        result.basins.push_back(std::move(leaf));
+    }
+
+    std::uint32_t pond = neighbours.empty() ? ponds.create(height) : neighbours.front();
+    for (const std::uint32_t other : neighbours) pond = ponds.unite(pond, other);
+    ponds.addCells(pond, height, cells, area);
+    ponds.at(pond).basin = next_basin;
+    ponds.at(pond).open = open;
+    return pond;
 }
 
 } // namespace
@@ -287,68 +369,8 @@ DepressionHierarchy buildDepressionHierarchy(
             }
         }
         if (open) result.has_open_boundary = true;
-        std::sort(neighbours.begin(), neighbours.end());
-        neighbours.erase(std::unique(neighbours.begin(), neighbours.end()), neighbours.end());
-        closed.clear();
-        for (const std::uint32_t pond : neighbours)
-        {
-            if (ponds.at(pond).open) open = true;
-            else if (ponds.at(pond).basin >= 0) closed.push_back(pond);
-        }
-
-        std::int64_t next_basin = -1;
-        if (open)
-        {
-            for (const std::uint32_t pond : closed)
-                finishBasin(result, ponds.at(pond), height, first_cell, true, -1);
-        }
-        else if (closed.size() >= 2)
-        {
-            // Children in ascending order, like in a decoded archive.
-            std::sort(closed.begin(), closed.end(), [&ponds](std::uint32_t left, std::uint32_t right)
-            {
-                return ponds.at(left).basin < ponds.at(right).basin;
-            });
-            next_basin = std::int64_t(result.basins.size());
-            DepressionBasin parent;
-            parent.index = std::uint64_t(next_basin);
-            parent.spill_cell = first_cell;
-            parent.formation_elevation_m = height;
-            parent.minimum_elevation_m = std::numeric_limits<double>::infinity();
-            for (const std::uint32_t pond : closed)
-            {
-                const std::uint64_t child_id = std::uint64_t(ponds.at(pond).basin);
-                const DepressionBasin &child = result.basins[std::size_t(child_id)];
-                if (child.minimum_elevation_m < parent.minimum_elevation_m)
-                {
-                    parent.minimum_elevation_m = child.minimum_elevation_m;
-                    parent.minimum_cell = child.minimum_cell;
-                }
-                parent.child_indices.push_back(child_id);
-                finishBasin(result, ponds.at(pond), height, first_cell, false, next_basin);
-            }
-            result.basins.push_back(std::move(parent));
-        }
-        else if (closed.size() == 1)
-            next_basin = ponds.at(closed.front()).basin;
-        else
-        {
-            // Newly appearing isolated flat plateau: local minimum.
-            next_basin = std::int64_t(result.basins.size());
-            DepressionBasin leaf;
-            leaf.index = std::uint64_t(next_basin);
-            leaf.minimum_cell = first_cell;
-            leaf.minimum_elevation_m = height;
-            leaf.formation_elevation_m = height;
-            leaf.spill_cell = first_cell;
-            result.basins.push_back(std::move(leaf));
-        }
-
-        std::uint32_t pond = neighbours.empty() ? ponds.create(height) : neighbours.front();
-        for (const std::uint32_t other : neighbours) pond = ponds.unite(pond, other);
-        ponds.addCells(pond, height, plateau.size(), area);
-        ponds.at(pond).basin = next_basin;
-        ponds.at(pond).open = open;
+        const std::uint32_t pond = rise(result, ponds, neighbours, closed, first_cell, height, open,
+                                        plateau.size(), area);
         for (const std::uint32_t cell : plateau) pond_of[std::size_t(cell)] = pond;
     };
 
@@ -369,6 +391,306 @@ DepressionHierarchy buildDepressionHierarchy(
             if (pond_of[std::size_t(sorted[first].index)] == rising)
                 floodPlateau(sorted[first].index, height);
         }
+    }
+    return result;
+}
+
+namespace
+{
+constexpr std::uint32_t Ocean = 0xFFFFFFFFU; // instead of a leaf: water runs off the grid
+
+// Something at a plateau that matters to the pond around a leaf: cells of it,
+// or a connection to the pond of another leaf or to the ocean.
+struct PlateauEvent
+{
+    std::uint64_t plateau = 0; // its first cell
+    double area = 0.0;
+    std::uint32_t height = 0;  // elevationKey
+    std::uint32_t leaf = 0;
+    std::uint32_t other = 0;   // the leaf itself if this is about cells
+    std::uint32_t cells = 0;
+};
+
+// For every cell the depression at the end of its dry path, or Ocean.
+// lowest gets the first cell of the lowest flat of every depression.
+CellVector<std::uint32_t> dryDepressions(const ElevationGrid &source, const CellStoragePointer &storage,
+                                         CellVector<std::uint64_t> &lowest,
+                                         const std::atomic<bool> *cancel_requested)
+{
+    constexpr std::uint32_t unknown = 0; // others are stored plus one, Ocean becomes 0xFFFFFFFF
+    const CellVector<std::uint8_t> directions =
+        dryD8Directions(source, true, cancel_requested, storage);
+    const std::uint64_t count = directions.size();
+    CellVector<std::uint32_t> leaf_of(storage);
+    leaf_of.resize(std::size_t(count));
+    for (std::uint64_t cell = 0; cell < count; ++cell)
+    {
+        if ((cell & 0xFFFFU) == 0) checkCancelled(cancel_requested);
+        if (directions[std::size_t(cell)] != NoDownstream) continue;
+        if (isBoundary(source, cell, false))
+        {
+            leaf_of[std::size_t(cell)] = Ocean;
+            continue;
+        }
+        if (lowest.size() + 2 >= Ocean) throw std::runtime_error("Too many depressions in this terrain");
+        lowest.push_back(cell);
+        leaf_of[std::size_t(cell)] = std::uint32_t(lowest.size());
+    }
+    const auto next = [&](std::uint64_t cell)
+    {
+        std::uint64_t downstream = 0;
+        adjacent(source, cell, directions[std::size_t(cell)], &downstream);
+        return downstream;
+    };
+    for (std::uint64_t cell = 0; cell < count; ++cell)
+    {
+        if ((cell & 0xFFFFU) == 0) checkCancelled(cancel_requested);
+        std::uint64_t end = cell;
+        while (leaf_of[std::size_t(end)] == unknown) end = next(end);
+        const std::uint32_t leaf = leaf_of[std::size_t(end)];
+        for (std::uint64_t at = cell; at != end; at = next(at)) leaf_of[std::size_t(at)] = leaf;
+    }
+    for (std::uint32_t &leaf : leaf_of)
+        if (leaf != Ocean) --leaf;
+    return leaf_of;
+}
+
+// Cells of equal elevation that are connected.
+class Plateaus
+{
+public:
+    Plateaus(const ElevationGrid &source, const CellStoragePointer &storage,
+             const std::atomic<bool> *cancel_requested) :
+        plateau_of(storage), first_cells(storage)
+    {
+        const std::uint64_t count = source.elevations_m.size();
+        this->plateau_of.resize(std::size_t(count));
+        this->first_cells.push_back(0); // number 0: a cell of its own
+        std::queue<std::uint64_t> ready;
+        std::uint64_t steps = 0;
+        const auto visit = [&](std::uint64_t cell, std::uint32_t plateau)
+        {
+            if ((++steps & 0xFFFFU) == 0) checkCancelled(cancel_requested);
+            for (int direction = 0; direction < 8; ++direction)
+            {
+                std::uint64_t other = 0;
+                if (!adjacent(source, cell, direction, &other) ||
+                    this->plateau_of[std::size_t(other)] != 0 ||
+                    source.elevations_m[std::size_t(other)] != source.elevations_m[std::size_t(cell)])
+                    continue;
+                this->plateau_of[std::size_t(other)] = plateau;
+                ready.push(other);
+            }
+        };
+        for (std::uint64_t cell = 0; cell < count; ++cell)
+        {
+            if (this->plateau_of[std::size_t(cell)] != 0) continue;
+            const std::uint32_t plateau = std::uint32_t(this->first_cells.size());
+            visit(cell, plateau);
+            if (ready.empty()) continue;
+            if (this->first_cells.size() >= Ocean) throw std::runtime_error("Too many flats in this terrain");
+            this->plateau_of[std::size_t(cell)] = plateau;
+            this->first_cells.push_back(cell);
+            while (!ready.empty())
+            {
+                const std::uint64_t at = ready.front();
+                ready.pop();
+                visit(at, plateau);
+            }
+        }
+    }
+
+    std::uint64_t firstCell(std::uint64_t cell) const
+    {
+        const std::uint32_t plateau = this->plateau_of[std::size_t(cell)];
+        return plateau == 0 ? cell : this->first_cells[std::size_t(plateau)];
+    }
+
+private:
+    CellVector<std::uint32_t> plateau_of;
+    CellVector<std::uint64_t> first_cells;
+};
+} // namespace
+
+DepressionHierarchy buildLargeDepressionHierarchy(
+    const ElevationGrid &source, const CellVector<float> &filled_m,
+    const CellStoragePointer &storage, const std::atomic<bool> *cancel_requested)
+{
+    checkCancelled(cancel_requested);
+    const std::uint64_t cell_count = std::uint64_t(source.columns) * source.rows;
+    if (source.columns < 2 || source.rows < 2 || cell_count != source.elevations_m.size() ||
+        cell_count != filled_m.size())
+        throw std::invalid_argument("Invalid source elevation raster for depression hierarchy");
+    validateRasterGeometry(source.geometry, source.columns, source.rows);
+
+    DepressionHierarchy result;
+    result.basins = CellVector<DepressionBasin>(storage);
+    result.valid_cells = cell_count;
+    result.columns = source.columns;
+    result.rows = source.rows;
+    result.has_open_boundary = true;
+
+    CellVector<std::uint64_t> lowest(storage);
+    CellVector<std::uint32_t> leaf_of = dryDepressions(source, storage, lowest, cancel_requested);
+    if (lowest.empty()) return result;
+    const std::uint32_t leaves = std::uint32_t(lowest.size());
+    // Ponds matter up to the level at which their water runs off the grid.
+    CellVector<float> outlet_m(storage);
+    outlet_m.resize(leaves);
+    for (std::uint32_t leaf = 0; leaf < leaves; ++leaf)
+        outlet_m[leaf] = filled_m[std::size_t(lowest[leaf])];
+
+    CellVector<PlateauEvent> events(storage);
+    {
+        const Plateaus plateaus(source, storage, cancel_requested);
+        // Calls emit(event) for all events of a row.
+        const auto rowEvents = [&](std::uint32_t row, double cell_area, const auto &emit)
+        {
+            PlateauEvent run; // neighbouring cells of the same plateau and leaf
+            std::array<std::uint32_t, 8> connected = {};
+            const auto pondAt = [&](std::uint64_t cell, float height)
+            {
+                const std::uint32_t leaf = leaf_of[std::size_t(cell)];
+                return leaf != Ocean && height <= outlet_m[leaf] ? leaf : Ocean;
+            };
+            for (std::uint32_t column = 0; column < source.columns; ++column)
+            {
+                const std::uint64_t cell = std::uint64_t(row) * source.columns + column;
+                const float height = source.elevations_m[std::size_t(cell)];
+                const std::uint32_t pond = pondAt(cell, height);
+                std::size_t connections = 0;
+                const auto connect = [&](std::uint32_t other)
+                {
+                    const auto end = connected.begin() + std::ptrdiff_t(connections);
+                    if (other == pond || std::find(connected.begin(), end, other) != end) return;
+                    connected[connections++] = other;
+                };
+                for (int direction = 0; direction < 8; ++direction)
+                {
+                    std::uint64_t other = 0;
+                    if (!adjacent(source, cell, direction, &other))
+                    {
+                        connect(Ocean);
+                        continue;
+                    }
+                    const float other_height = source.elevations_m[std::size_t(other)];
+                    if (other_height < height || (other_height == height && other > cell))
+                        connect(pondAt(other, height));
+                }
+                if (pond == Ocean && connections == 0) continue;
+                PlateauEvent event;
+                event.plateau = plateaus.firstCell(cell);
+                event.height = elevationKey(height);
+                for (std::size_t index = 0; index < connections; ++index)
+                {
+                    event.leaf = pond != Ocean ? pond : connected[index];
+                    event.other = pond != Ocean ? connected[index] : Ocean;
+                    emit(event);
+                }
+                if (pond == Ocean) continue;
+                if (run.cells != 0 && (run.leaf != pond || run.plateau != event.plateau))
+                {
+                    emit(run);
+                    run.cells = 0;
+                }
+                event.leaf = event.other = pond;
+                event.cells = run.cells + 1;
+                event.area = event.cells * cell_area;
+                run = event;
+            }
+            if (run.cells != 0) emit(run);
+        };
+        // Count, then write, so that there is no need for twice the space.
+        const std::uint32_t bands = Internal::bandCount(0, source.columns, source.rows);
+        std::vector<std::uint64_t> starts(std::size_t(bands) + 1, 0);
+        for (const bool writing : {false, true})
+        {
+            Internal::inParallel(bands, [&](std::uint32_t band)
+            {
+                std::uint64_t at = writing ? starts[band] : 0;
+                const std::uint32_t end = Internal::bandStart(band + 1, bands, source.rows);
+                for (std::uint32_t row = Internal::bandStart(band, bands, source.rows); row < end; ++row)
+                {
+                    checkCancelled(cancel_requested);
+                    if (writing)
+                        rowEvents(row, rasterRowCellAreaM2(source.geometry, source.columns, row),
+                            [&](const PlateauEvent &event) { events[std::size_t(at++)] = event; });
+                    else rowEvents(row, 0.0, [&](const PlateauEvent &) { ++at; });
+                }
+                if (!writing) starts[std::size_t(band) + 1] = at;
+            });
+            if (writing) break;
+            for (std::size_t band = 0; band < bands; ++band) starts[band + 1] += starts[band];
+            events.resize(std::size_t(starts.back()));
+        }
+    }
+    leaf_of = CellVector<std::uint32_t>(storage);
+
+    // Leaves whose ponds meet before their water runs off belong together. Each
+    // such group is named by its first leaf.
+    CellVector<std::uint32_t> group_of(storage);
+    group_of.resize(leaves);
+    for (std::uint32_t leaf = 0; leaf < leaves; ++leaf) group_of[leaf] = leaf;
+    const auto group = [&group_of](std::uint32_t leaf)
+    {
+        while (group_of[leaf] != leaf) leaf = group_of[leaf] = group_of[group_of[leaf]];
+        return leaf;
+    };
+    for (std::size_t at = 0; at < events.size(); ++at)
+    {
+        if ((at & 0xFFFFU) == 0) checkCancelled(cancel_requested);
+        const PlateauEvent &event = events[at];
+        if (event.other == Ocean || event.other == event.leaf) continue;
+        const std::uint32_t left = group(event.leaf);
+        const std::uint32_t right = group(event.other);
+        group_of[std::max(left, right)] = std::min(left, right);
+    }
+    for (std::uint32_t leaf = 0; leaf < leaves; ++leaf) group_of[leaf] = group(leaf);
+
+    // Now the water rises in one group after the other.
+    std::uint64_t comparisons = 0;
+    std::sort(events.begin(), events.end(), [&](const PlateauEvent &left, const PlateauEvent &right)
+    {
+        if ((++comparisons & 0xFFFFFU) == 0) checkCancelled(cancel_requested);
+        const std::uint32_t left_group = group_of[left.leaf];
+        const std::uint32_t right_group = group_of[right.leaf];
+        if (left_group != right_group) return left_group < right_group;
+        if (left.height != right.height) return left.height < right.height;
+        return left.plateau < right.plateau;
+    });
+    Ponds ponds(leaves, storage);
+    for (std::uint32_t leaf = 0; leaf < leaves; ++leaf)
+        ponds.start(leaf, source.elevations_m[std::size_t(lowest[leaf])]);
+    result.basins.reserve(std::size_t(leaves) * 2);
+    std::vector<std::uint32_t> neighbours;
+    std::vector<std::uint32_t> closed;
+    for (std::size_t at = 0; at < events.size();)
+    {
+        const PlateauEvent first = events[at];
+        const std::uint32_t first_group = group_of[first.leaf];
+        neighbours.clear();
+        bool open = false;
+        std::uint64_t cells = 0;
+        double area = 0.0;
+        for (; at < events.size(); ++at)
+        {
+            const PlateauEvent &event = events[at];
+            if (event.plateau != first.plateau || group_of[event.leaf] != first_group) break;
+            if ((at & 0xFFFFU) == 0) checkCancelled(cancel_requested);
+            cells += event.cells;
+            area += event.area;
+            for (const std::uint32_t leaf : {event.leaf, event.other})
+            {
+                if (leaf == Ocean)
+                {
+                    open = true;
+                    continue;
+                }
+                const std::uint32_t pond = ponds.find(leaf);
+                if (neighbours.empty() || neighbours.back() != pond) neighbours.push_back(pond);
+            }
+        }
+        rise(result, ponds, neighbours, closed, first.plateau, keyElevation(first.height), open, cells, area);
     }
     return result;
 }

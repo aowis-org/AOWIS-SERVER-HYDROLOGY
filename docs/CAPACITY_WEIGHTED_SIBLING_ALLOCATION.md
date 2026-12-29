@@ -142,11 +142,11 @@ solver, a cell's entire event runoff is processed as a static volume, so this
 is **not** a time-step-by-time-step equilibration algorithm.
 
 Runtime is approximately the same order as ordinary redistribution: one
-complete original-DEM D8 solve, a bottom-up basin traversal, and iteratively
-bounded subtree fills. The weighted method additionally sorts each visited
+complete original-DEM D8 solve, a bottom-up basin traversal, and a top-down one
+that hands the water on to the children. The weighted method additionally sorts each visited
 node's direct children by index and calculates a capacity sum. It does not
 run the expensive two-policy sensitivity diagnostic unless explicitly asked.
-Memory grows with the basin hierarchy and the active iterative traversal,
+Memory grows with the basin hierarchy,
 not with a new full-resolution raster. Cancel long operations with the
 optional cancellation flag.
 

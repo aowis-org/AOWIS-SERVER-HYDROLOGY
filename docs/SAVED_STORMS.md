@@ -26,14 +26,14 @@ Storms are not versioned: there is one set of settings and one result.
 | `DELETE /v1/storms/{id}` | 200 | Delete the storm and its files: `{"id": "...", "deleted": true}` |
 | `POST /v1/storms/{id}/duplicate` | 201 | Copy the storm; optional body with changed fields |
 | `GET /v1/storms/{id}/estimate` | 200 | Time, memory and disk space for calculating the current settings |
-| `POST /v1/storms/{id}/calculation` | 202 | Calculate the current settings |
+| `POST /v1/storms/{id}/calculation` | 202 | Calculate the current settings; body `{"allow_chunks": true}` allows [chunks](#storms-larger-than-the-memory) |
 | `DELETE /v1/storms/{id}/calculation` | 200 | Cancel the calculation |
 
 All of them except the list, the estimate and DELETE of a storm answer with the storm object
 below. Errors are `{"error": "..."}` with 400 (rejected input), 404 (unknown
-storm), 409 (nothing to cancel, or the storm is too large) or 500 (cannot write).
-`GET /status` reports `"saved_storms": true` and `"storm_estimates": true`; older
-servers lack these fields.
+storm), 409 (nothing to cancel, the storm is too large or needs chunks) or 500 (cannot
+write). `GET /status` reports `"saved_storms": true`, `"storm_estimates": true` and
+`"storm_chunks": true`; older servers lack these fields.
 
 ## Fields a client sets
 
@@ -159,7 +159,7 @@ space of the server. `GET /v1/storms/{id}/estimate` tells before a calculation:
   "memory_bytes": 4435121396, "memory_available_bytes": 16353546240,
   "disk_bytes": 9408026992, "disk_available_bytes": 61000000000,
   "maximum_cells": 628000000, "feasible": true, "obstacle": "",
-  "suggested_grid_coarsening": null
+  "suggested_grid_coarsening": null, "chunks": null
 }
 ```
 
@@ -176,13 +176,52 @@ space of the server. `GET /v1/storms/{id}/estimate` tells before a calculation:
   system does not tell.
 - When `feasible` is false, `obstacle` is `cells` (`max_cells` in the configuration),
   `memory` or `disk`, and `suggested_grid_coarsening` is the smallest value that fits,
-  or `null`. Starting the calculation then answers 409, before any terrain is fetched.
+  or `null`. Starting the calculation then answers 409, before any terrain is fetched,
+  unless `chunks` offers another way.
 - 400 means that the storm has no area.
 
 A calculation needs at least 26 bytes of memory and 58 bytes of disk space per cell. At
 30 m, 16 GB of free memory are enough for some 500 million cells or 300,000 km² in
 Central Europe; a coarsening of 3 takes a ninth of the cells. Coarser cells average
 the terrain, so narrow valleys, dams and streets disappear.
+
+### Storms larger than the memory
+
+A storm that needs more memory than is free can be calculated in chunks: the arrays are
+kept in temporary files, and only the part that is being worked on is in memory. Every
+array still covers the whole terrain, so water from a distant mountain reaches a distant
+basin as usual, and the results are the same as in one go. Only the numbering of the
+basins differs. It takes longer and needs more disk space, so somebody has to agree first:
+
+1. The estimate says `"feasible": false, "obstacle": "memory"`, and `chunks` tells what the
+   other way costs:
+
+   ```json
+   "chunks": {"seconds": 1540.0, "terrain_seconds": 1100.0, "measured": false,
+              "disk_bytes": 42000000000, "feasible": true}
+   ```
+
+   `feasible` is false when the disk has not enough space either. `chunks` is `null` when
+   the storm fits into the memory or exceeds `max_cells`.
+2. `POST /v1/storms/{id}/calculation` with `{"allow_chunks": true}` starts it. Without that,
+   it answers 409 with an error that begins with `Storm needs chunks`. If the memory is only
+   found to be too small when a queued calculation begins, the storm fails with the same
+   text. With `allow_chunks`, a storm that does fit is still calculated in one go.
+3. `calculation.in_chunks` says which way was taken.
+
+What to expect:
+
+- About 84 bytes of disk space per cell while it runs, 58 afterwards. Nothing has to be
+  cleaned up after a crash on Linux and macOS, the files have no name there.
+- The time depends on the disk and on how much memory there is for each cell; `seconds` is
+  a rough guess until the server has finished a first calculation in chunks. It keeps those
+  speeds in `<output_directory>/calculation-speed-chunks.json`. A hard disk instead of an
+  SSD can be many times slower.
+- `max_cells` still applies when it is set, `max_active_terrain_cells` does not.
+- At most 4,294,967,294 basins in one terrain. Cells are not limited in practice.
+- Rivers, catchments, volume and speed of such a storm also use temporary files when the
+  memory is short, without asking. Terrain analyses started with `POST /v1/jobs` and
+  coupled simulations always need the memory.
 
 The native terrain has fewer columns per degree towards the poles, with steps at
 50°, 60°, 70° and 80°. An area that crosses one is brought to one spacing, so that it

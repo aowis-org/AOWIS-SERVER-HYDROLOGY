@@ -3,6 +3,7 @@
 
 #include <aowis/hydrology/analysis.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -11,6 +12,41 @@
 
 namespace Aowis::Hydrology
 {
+
+// The basins that merge into one, in ascending order. Almost always there are
+// two; these take no memory of their own.
+class BasinChildren
+{
+public:
+    using value_type = std::uint64_t;
+
+    BasinChildren() = default;
+    std::size_t size() const { return this->more.empty() ? this->count : this->more.size(); }
+    bool empty() const { return size() == 0; }
+    std::uint64_t *begin() { return this->more.empty() ? this->first.data() : this->more.data(); }
+    std::uint64_t *end() { return begin() + size(); }
+    const std::uint64_t *begin() const { return this->more.empty() ? this->first.data() : this->more.data(); }
+    const std::uint64_t *end() const { return begin() + size(); }
+    std::uint64_t &operator[](std::size_t position) { return begin()[position]; }
+    std::uint64_t operator[](std::size_t position) const { return begin()[position]; }
+    std::uint64_t front() const { return *begin(); }
+    std::uint64_t back() const { return *(end() - 1); }
+    void push_back(std::uint64_t basin)
+    {
+        if (this->more.empty() && this->count < this->first.size())
+        {
+            this->first[this->count++] = basin;
+            return;
+        }
+        if (this->more.empty()) this->more.assign(this->first.begin(), this->first.end());
+        this->more.push_back(basin);
+    }
+
+private:
+    std::array<std::uint64_t, 2> first{};
+    std::uint32_t count = 0;
+    std::vector<std::uint64_t> more; // all of them, when there are more
+};
 
 // One connected ponding basin in a raster-centre, 8-neighbour bathtub model.
 // Leaves originate at closed regional minima; a parent basin is formed when
@@ -21,7 +57,7 @@ struct DepressionBasin
 {
     std::uint64_t index = 0;
     std::int64_t parent_index = -1; // -1 means the basin ultimately drains outside, or is unresolved.
-    std::vector<std::uint64_t> child_indices;
+    BasinChildren child_indices;
     std::uint64_t minimum_cell = 0;
     double minimum_elevation_m = 0.0;
     // The lowest level at which all child basins are one connected pond.
@@ -40,7 +76,7 @@ struct DepressionBasin
 
 struct DepressionHierarchy
 {
-    std::vector<DepressionBasin> basins;
+    CellVector<DepressionBasin> basins;
     // True when at least one valid cell touches the exterior of the supplied
     // raster or a permitted NoData hole. This alone does NOT establish that
     // all catchments upstream of the raster are included.
@@ -59,6 +95,18 @@ struct DepressionHierarchy
 DepressionHierarchy buildDepressionHierarchy(
     const ElevationGrid &source,
     bool reject_interior_nodata = true,
+    const std::atomic<bool> *cancel_requested = nullptr);
+
+// The same basins for terrain that does not fit into memory. filled_m is the
+// terrain with all depressions filled. Working arrays and basins are kept in the
+// storage. Every group of basins with a common outlet is worked on by itself, so
+// the basins are numbered group after group, and by formation elevation only
+// within a group; children still come before their parent. Missing cells are not
+// allowed.
+DepressionHierarchy buildLargeDepressionHierarchy(
+    const ElevationGrid &source,
+    const CellVector<float> &filled_m,
+    const CellStoragePointer &storage,
     const std::atomic<bool> *cancel_requested = nullptr);
 
 struct BasinStorageState

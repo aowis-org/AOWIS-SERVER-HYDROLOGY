@@ -189,7 +189,7 @@ is never silently replaced with guessed values.
 ## Memory, performance and accuracy
 
 The first calculation uses the original dry D8 graph and the saved depression
-hierarchy; it remains in-memory, not out-of-core. The archive saves *subsequent*
+hierarchy, in memory or, when that is short, in temporary files. The archive saves *subsequent*
 queries and survives server restart, but does not make the initial solve
 asynchronous or bound its peak RAM consumption. Record writes are buffered,
 and subsequent pages read only their own records after validating a fixed-size

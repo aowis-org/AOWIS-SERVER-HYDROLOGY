@@ -888,7 +888,7 @@ ElevationGrid readTerrain(const SourceConfig &source, ElevationGrid grid,
     if (source.max_concurrent_requests < 1 || source.max_concurrent_requests > 4)
         throw std::invalid_argument("Map maximum concurrent requests must be in range 1..4");
     const std::uint64_t cells = std::uint64_t(grid.columns) * grid.rows;
-    if (cells == 0 || cells > MaximumGridCells)
+    if (cells == 0 || cells > MaximumLargeGridCells)
         throw std::invalid_argument("DEM grid too large for this job");
     if (coarsening < 1 || coarsening > MaximumCoarsening || (coarsening > 1 && !native_aligned) ||
         std::uint64_t(coarsening) * std::max(grid.columns, grid.rows) > MaximumGridSide)

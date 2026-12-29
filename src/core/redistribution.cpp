@@ -2,11 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <limits>
 #include <queue>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace Aowis::Hydrology
 {
@@ -49,138 +49,111 @@ bool boundaryCell(const ElevationGrid &grid, std::uint64_t cell)
     return x == 0 || y == 0 || x + 1 == grid.columns || y + 1 == grid.rows;
 }
 
-// Put incremental water into a subtree. Iterative traversal avoids call-stack
-// exhaustion for deeply nested terrain; children are filled before their
-// parent accumulates the volume above the saddle. Sibling allocation is
-// deterministic, NOT a simulation of velocities through individual spillways.
-double addToSubtree(std::uint64_t index, double water,
-                    const DepressionHierarchy &hierarchy,
-                    std::vector<BasinRedistributionState> &states,
-                    std::uint64_t *visit_budget,
-                    SiblingAllocationOrder order, bool weighted)
+double unusedCapacity(const DepressionBasin &basin, const BasinRedistributionState &state)
 {
-    if (water <= 0.0) return 0.0;
-    struct Frame
-    {
-        std::uint64_t basin;
-        double accepted;
-        double remaining_for_children;
-        std::size_t next_child = 0;
-        // Only populated for the optional symmetric allocation. Both arrays
-        // are sorted by stable basin index, not the hierarchy's child order.
-        std::vector<std::uint64_t> weighted_children;
-        std::vector<double> weighted_quotas;
-    };
-    const std::size_t count = hierarchy.basins.size();
-    std::vector<Frame> stack;
-    const std::function<void(std::uint64_t, double)> push =
-        [&](std::uint64_t basin_index, double available)
-    {
-        if (*visit_budget == 0 || basin_index >= count)
-            throw std::runtime_error("Invalid or cyclic depression hierarchy");
-        --*visit_budget;
-        const DepressionBasin &basin = hierarchy.basins[std::size_t(basin_index)];
-        const double cap = basin.capacity_at_spill_m3;
-        if (!std::isfinite(cap) || cap < 0.0)
-            throw std::invalid_argument("Runoff reached a basin without finite spill capacity");
-        const double remaining = std::max(0.0,
-            cap - states[std::size_t(basin_index)].stored_in_subtree_m3);
-        const double accepted = std::min(available, remaining);
-        Frame frame{basin_index, accepted, accepted, 0, {}, {}};
-        if (weighted && !basin.child_indices.empty() && accepted > 0.0)
-        {
-            frame.weighted_children = basin.child_indices;
-            std::sort(frame.weighted_children.begin(), frame.weighted_children.end());
-            std::vector<double> deficits;
-            deficits.reserve(frame.weighted_children.size());
-            double total_deficit = 0.0;
-            for (const std::uint64_t child_index : frame.weighted_children)
-            {
-                if (child_index >= count)
-                    throw std::invalid_argument("Invalid depression child index");
-                const double child_cap = hierarchy.basins[std::size_t(child_index)].capacity_at_spill_m3;
-                const double child_stored = states[std::size_t(child_index)].stored_in_subtree_m3;
-                if (!std::isfinite(child_cap) || !std::isfinite(child_stored) ||
-                    child_cap < 0.0 || child_stored < 0.0 || child_stored > child_cap +
-                        1e-8 * std::max(1.0, child_cap))
-                    throw std::invalid_argument("Invalid child storage capacity");
-                const double deficit = std::max(0.0, child_cap - child_stored);
-                deficits.push_back(deficit);
-                total_deficit += deficit;
-            }
-            if (!std::isfinite(total_deficit))
-                throw std::invalid_argument("Nonfinite sibling storage capacity");
-            const double distributable = std::min(accepted, total_deficit);
-            frame.weighted_quotas.resize(deficits.size(), 0.0);
-            if (total_deficit > 0.0 && distributable > 0.0)
-            {
-                // Progressive normalized shares avoid a large final
-                // correction and assign the exact remaining budget to the
-                // final eligible child, within its physical deficit.
-                double remaining_budget = distributable;
-                double remaining_deficit = total_deficit;
-                for (std::size_t i = 0; i < deficits.size(); ++i)
-                {
-                    const double deficit = deficits[i];
-                    if (deficit <= 0.0) continue;
-                    const double quota = deficit >= remaining_deficit ?
-                        remaining_budget :
-                        remaining_budget * (deficit / remaining_deficit);
-                    frame.weighted_quotas[i] = std::min(deficit,
-                        std::max(0.0, quota));
-                    remaining_budget = std::max(0.0,
-                        remaining_budget - frame.weighted_quotas[i]);
-                    remaining_deficit = std::max(0.0,
-                        remaining_deficit - deficit);
-                }
-            }
-        }
-        stack.push_back(std::move(frame));
-    };
-    push(index, water);
-    double finished = 0.0;
-    while (!stack.empty())
-    {
-        Frame &top = stack.back();
-        const DepressionBasin &basin = hierarchy.basins[std::size_t(top.basin)];
-        if (weighted && top.next_child < top.weighted_children.size())
-        {
-            const std::size_t position = top.next_child++;
-            const double quota = top.weighted_quotas[position];
-            if (quota > 0.0)
-                push(top.weighted_children[position], quota);
-            continue;
-        }
-        if (!weighted && top.remaining_for_children > 0.0 &&
-            top.next_child < basin.child_indices.size())
-        {
-            const std::size_t ordinal = top.next_child++;
-            const std::size_t position = order == SiblingAllocationOrder::BasinIndexDescending ?
-                basin.child_indices.size() - ordinal - 1 : ordinal;
-            const std::uint64_t child = basin.child_indices[position];
-            push(child, top.remaining_for_children);
-            continue;
-        }
-        BasinRedistributionState &state = states[std::size_t(top.basin)];
-        state.stored_in_subtree_m3 += top.accepted;
-        const double cap = basin.capacity_at_spill_m3;
-        state.at_spill = cap - state.stored_in_subtree_m3 <=
-            1e-10 * std::max(1.0, cap);
-        finished = top.accepted;
-        stack.pop_back();
-        if (!stack.empty())
-            stack.back().remaining_for_children = std::max(
-                0.0, stack.back().remaining_for_children - finished);
-    }
-    return finished;
+    return std::max(0.0, basin.capacity_at_spill_m3 - state.stored_in_subtree_m3);
 }
+
+// Hands water that a merge node has accepted on to its children: they are
+// filled before water stands above the saddle between them. Sibling allocation
+// is deterministic, NOT a simulation of velocities through individual spillways.
+class SubtreeFilling
+{
+public:
+    SubtreeFilling(const DepressionHierarchy &hierarchy, CellVector<BasinRedistributionState> &states,
+                   CellVector<double> &accepted, SiblingAllocationOrder order, bool weighted)
+        : hierarchy(hierarchy), states(states), accepted(accepted), order(order), weighted(weighted)
+    {
+    }
+
+    // Water arrives at a basin, which takes what still fits.
+    double add(std::uint64_t index, double water)
+    {
+        if (water <= 0.0)
+            return 0.0;
+        BasinRedistributionState &state = this->states[std::size_t(index)];
+        const double taken = std::min(water,
+            unusedCapacity(this->hierarchy.basins[std::size_t(index)], state));
+        state.stored_in_subtree_m3 += taken;
+        this->accepted[std::size_t(index)] += taken;
+        // Reached by water; whether it is full follows once all has arrived.
+        state.at_spill = true;
+        return taken;
+    }
+
+    // Once nothing more arrives at the basin.
+    void finish(std::uint64_t index)
+    {
+        const DepressionBasin &basin = this->hierarchy.basins[std::size_t(index)];
+        BasinRedistributionState &state = this->states[std::size_t(index)];
+        state.at_spill = state.at_spill && basin.capacity_at_spill_m3 - state.stored_in_subtree_m3 <=
+            1e-10 * std::max(1.0, basin.capacity_at_spill_m3);
+        const double water = this->accepted[std::size_t(index)];
+        if (basin.child_indices.empty() || water <= 0.0)
+            return;
+        if (this->weighted)
+            fillWeighted(basin, water);
+        else
+            fillInOrder(basin, water);
+    }
+
+private:
+    void fillInOrder(const DepressionBasin &basin, double water)
+    {
+        const std::size_t count = basin.child_indices.size();
+        for (std::size_t ordinal = 0; ordinal < count && water > 0.0; ++ordinal)
+        {
+            const std::size_t position = this->order == SiblingAllocationOrder::BasinIndexDescending
+                ? count - ordinal - 1 : ordinal;
+            water = std::max(0.0, water - add(basin.child_indices[position], water));
+        }
+    }
+
+    void fillWeighted(const DepressionBasin &basin, double water)
+    {
+        // By stable basin index, not the hierarchy's child order.
+        this->children.assign(basin.child_indices.begin(), basin.child_indices.end());
+        std::sort(this->children.begin(), this->children.end());
+        double remaining_deficit = 0.0;
+        for (const std::uint64_t child : this->children)
+            remaining_deficit += deficit(child);
+        if (!std::isfinite(remaining_deficit))
+            throw std::invalid_argument("Nonfinite sibling storage capacity");
+        // Progressive normalized shares avoid a large final correction and
+        // assign the exact remaining budget to the final eligible child,
+        // within its physical deficit.
+        double remaining_budget = std::min(water, remaining_deficit);
+        for (const std::uint64_t child : this->children)
+        {
+            const double child_deficit = deficit(child);
+            if (child_deficit <= 0.0)
+                continue;
+            const double quota = child_deficit >= remaining_deficit
+                ? remaining_budget : remaining_budget * (child_deficit / remaining_deficit);
+            remaining_budget = std::max(0.0, remaining_budget - add(child, quota));
+            remaining_deficit = std::max(0.0, remaining_deficit - child_deficit);
+        }
+    }
+
+    double deficit(std::uint64_t index) const
+    {
+        return unusedCapacity(this->hierarchy.basins[std::size_t(index)], this->states[std::size_t(index)]);
+    }
+
+    const DepressionHierarchy &hierarchy;
+    CellVector<BasinRedistributionState> &states;
+    CellVector<double> &accepted;
+    SiblingAllocationOrder order;
+    bool weighted;
+    std::vector<std::uint64_t> children;
+};
 }
 
 namespace
 {
 RunoffRedistribution redistributeWithAllocation(
     const ElevationGrid &original_dem, const DepressionHierarchy &hierarchy,
-    std::vector<double> moving, SiblingAllocationOrder order,
+    CellVector<double> moving, SiblingAllocationOrder order,
     bool weighted, const std::atomic<bool> *cancel_requested)
 {
     if (order != SiblingAllocationOrder::BasinIndexAscending &&
@@ -204,7 +177,9 @@ RunoffRedistribution redistributeWithAllocation(
             throw std::invalid_argument("Invalid elevation coverage or runoff volume");
     }
     const std::size_t basin_count = hierarchy.basins.size();
-    std::vector<std::uint8_t> seen(basin_count, 0);
+    const CellStoragePointer storage = moving.storage();
+    CellVector<std::uint8_t> seen(storage);
+    seen.resize(basin_count);
     for (std::size_t i = 0; i < basin_count; ++i)
     {
         const DepressionBasin &basin = hierarchy.basins[i];
@@ -239,7 +214,8 @@ RunoffRedistribution redistributeWithAllocation(
     // Identify the connected minimum plateau for every leaf. Flat routing
     // chooses a deterministic sink which need not equal the hierarchy's
     // minimum_cell, so match the entire equal-elevation plateau.
-    std::vector<std::uint32_t> minimum_owner(std::size_t(cells), NoOwner);
+    CellVector<std::uint32_t> minimum_owner(storage);
+    minimum_owner.assign(std::size_t(cells), NoOwner);
     std::queue<std::uint64_t> frontier;
     for (std::size_t i = 0; i < basin_count; ++i)
     {
@@ -275,14 +251,16 @@ RunoffRedistribution redistributeWithAllocation(
 
     // Only the dry D8 links are needed; avoid analyze()'s priority flood and
     // its additional per-cell rasters.
-    const std::vector<std::uint8_t> dry_directions =
-        dryD8Directions(original_dem, true, cancel_requested);
+    const CellVector<std::uint8_t> dry_directions =
+        dryD8Directions(original_dem, true, cancel_requested, storage);
     const auto downstream = [&](std::uint64_t cell)
     {
         return downstreamCell(original_dem.columns, cell, dry_directions[std::size_t(cell)]);
     };
-    std::vector<std::uint8_t> incoming(std::size_t(cells), 0);
+    CellVector<std::uint8_t> incoming(storage);
+    incoming.resize(std::size_t(cells));
     RunoffRedistribution result;
+    result.basins = CellVector<BasinRedistributionState>(storage);
     result.basins.resize(basin_count);
     for (std::size_t i = 0; i < basin_count; ++i)
         result.basins[i].basin_index = std::uint64_t(i);
@@ -336,31 +314,40 @@ RunoffRedistribution redistributeWithAllocation(
 
     // Basin indices are topological (children precede parents). A child
     // retains its capacity and passes excess to the next merge node, which
-    // may fill sibling deficits before rising above the saddle itself.
-    PreciseSum storage;
+    // may fill sibling deficits before rising above the saddle itself. How much
+    // a node takes does not depend on where in its subtree the water goes, and
+    // only its ancestors add more later. So all of it is handed down at once,
+    // in a second pass, instead of walking down again for every addition.
+    PreciseSum stored;
     PreciseSum basin_outflow;
+    CellVector<double> accepted(storage);
+    accepted.resize(basin_count);
+    SubtreeFilling filling(hierarchy, result.basins, accepted, order, weighted);
     for (std::size_t i = 0; i < basin_count; ++i)
     {
         if ((i & 4095U) == 0) checkCancellation(cancel_requested);
         const DepressionBasin &basin = hierarchy.basins[i];
         BasinRedistributionState &state = result.basins[i];
         double available = state.direct_inflow_m3;
-        for (const std::uint64_t child : basin.child_indices)
-            available += result.basins[std::size_t(child)].overflow_m3;
         // The parent already includes water held in its descendants.
         for (const std::uint64_t child : basin.child_indices)
+        {
+            available += result.basins[std::size_t(child)].overflow_m3;
             state.stored_in_subtree_m3 += result.basins[std::size_t(child)].stored_in_subtree_m3;
-        std::uint64_t budget = basin_count + 1;
-        const double added = addToSubtree(std::uint64_t(i), available, hierarchy,
-                                          result.basins, &budget, order, weighted);
-        state.overflow_m3 = std::max(0.0, available - added);
+        }
+        state.overflow_m3 = std::max(0.0, available - filling.add(i, available));
         if (basin.parent_index < 0)
         {
-            storage.add(state.stored_in_subtree_m3);
+            stored.add(state.stored_in_subtree_m3);
             basin_outflow.add(state.overflow_m3);
         }
     }
-    result.basin_storage_m3 = storage.value();
+    for (std::size_t i = basin_count; i-- > 0;)
+    {
+        if ((i & 4095U) == 0) checkCancellation(cancel_requested);
+        filling.finish(i);
+    }
+    result.basin_storage_m3 = stored.value();
     result.basin_boundary_outflow_m3 = basin_outflow.value();
     result.total_boundary_outflow_m3 = result.direct_boundary_outflow_m3 +
         result.basin_boundary_outflow_m3;
@@ -376,7 +363,7 @@ RunoffRedistribution redistributeWithAllocation(
 
 RunoffRedistribution redistributeRunoffWithSiblingOrder(
     const ElevationGrid &original_dem, const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3, SiblingAllocationOrder order,
+    const CellVector<double> &runoff_volume_m3, SiblingAllocationOrder order,
     const std::atomic<bool> *cancel_requested)
 {
     return redistributeWithAllocation(original_dem, hierarchy, runoff_volume_m3,
@@ -385,7 +372,7 @@ RunoffRedistribution redistributeRunoffWithSiblingOrder(
 
 RunoffRedistribution redistributeRunoffWithSiblingPolicy(
     const ElevationGrid &original_dem, const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3, SiblingAllocationPolicy policy,
+    const CellVector<double> &runoff_volume_m3, SiblingAllocationPolicy policy,
     const std::atomic<bool> *cancel_requested)
 {
     if (policy != SiblingAllocationPolicy::IndexAscending &&
@@ -399,7 +386,7 @@ RunoffRedistribution redistributeRunoffWithSiblingPolicy(
 
 RunoffRedistribution redistributeRunoff(
     const ElevationGrid &original_dem, const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3,
+    const CellVector<double> &runoff_volume_m3,
     const std::atomic<bool> *cancel_requested)
 {
     return redistributeRunoffWithSiblingOrder(original_dem, hierarchy, runoff_volume_m3,
@@ -408,7 +395,7 @@ RunoffRedistribution redistributeRunoff(
 
 RunoffRedistribution redistributeRunoff(
     const ElevationGrid &original_dem, const DepressionHierarchy &hierarchy,
-    std::vector<double> &&runoff_volume_m3, const std::atomic<bool> *cancel_requested)
+    CellVector<double> &&runoff_volume_m3, const std::atomic<bool> *cancel_requested)
 {
     return redistributeWithAllocation(original_dem, hierarchy, std::move(runoff_volume_m3),
         SiblingAllocationOrder::BasinIndexAscending, false, cancel_requested);
@@ -416,7 +403,7 @@ RunoffRedistribution redistributeRunoff(
 
 SiblingAllocationSensitivity assessSiblingAllocationSensitivity(
     const ElevationGrid &original_dem, const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3,
+    const CellVector<double> &runoff_volume_m3,
     const std::atomic<bool> *cancel_requested)
 {
     const RunoffRedistribution ascending = redistributeRunoffWithSiblingOrder(

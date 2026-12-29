@@ -1,11 +1,13 @@
 #ifndef AOWIS_HYDROLOGY_ANALYSIS_H
 #define AOWIS_HYDROLOGY_ANALYSIS_H
 
+#include <aowis/hydrology/cell_storage.h>
 #include <aowis/hydrology/geometry.h>
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -19,7 +21,7 @@ struct ElevationGrid
     std::uint32_t columns = 0;
     std::uint32_t rows = 0;
     RasterGeometry geometry;
-    std::vector<float> elevations_m;
+    CellVector<float> elevations_m;
 };
 
 struct AnalysisOptions
@@ -42,10 +44,15 @@ struct AnalysisOptions
     // Rows are divided into this many bands that are calculated at the same
     // time; 0 chooses by processor and grid size. Never changes the result.
     std::uint32_t bands = 0;
+    // Keeps the working arrays and the result on the disk. Then the bands are
+    // as small as its memory asks for. Never changes the result.
+    CellStoragePointer storage;
 };
 
-// Cells are numbered with 32 bits in the large working arrays.
+// In memory, cells are numbered with 32 bits. Not a limit with a CellStorage.
 inline constexpr std::uint64_t MaximumGridCells = 0xFFFFFFF0ULL;
+// With one, far more than all land on earth in the finest terrain has.
+inline constexpr std::uint64_t MaximumLargeGridCells = 1ULL << 52;
 
 struct AnalysisStatistics
 {
@@ -68,14 +75,14 @@ struct AnalysisResult : AnalysisStatistics
     ElevationGrid source;
     // Routing terrain: physical fill level if enabled, otherwise source DEM.
     // Never includes synthetic epsilon slopes (flat routing is topological).
-    std::vector<float> conditioned_elevations_m;
+    CellVector<float> conditioned_elevations_m;
     // Potential fill depth for every cell, regardless of routing policy.
     // NaN at missing cells. Derived from *unmodified* terrain; not a
     // prediction of actual flooding or basin water level.
     std::vector<float> potential_fill_depth_m;
     std::vector<std::int64_t> downstream;
     std::vector<std::uint64_t> upstream_cell_count;
-    std::vector<double> upstream_area_m2;
+    CellVector<double> upstream_area_m2;
     // Cut-depth diagnostics only for accepted constrained breaches. Cuts are
     // negative elevation changes, and are not inferred rainfall volumes.
     std::vector<float> breach_cut_depth_m;
@@ -99,22 +106,39 @@ inline std::int64_t downstreamCell(std::uint32_t columns, std::uint64_t cell,
 struct CompactAnalysis : AnalysisStatistics
 {
     ElevationGrid source;
-    std::vector<float> conditioned_elevations_m;
+    CellVector<float> conditioned_elevations_m;
     // Empty when it equals the conditioned terrain.
-    std::vector<float> separate_filled_elevations_m;
-    std::vector<std::uint8_t> directions;
-    std::vector<std::uint32_t> upstream_cell_count;
-    std::vector<double> upstream_area_m2;
+    CellVector<float> separate_filled_elevations_m;
+    CellVector<std::uint8_t> directions;
+    // Without what is above 32 bits, see upstreamCellCount().
+    CellVector<std::uint32_t> upstream_cell_count;
+    // The upper 32 bits of the few cells that have some.
+    std::map<std::uint64_t, std::uint32_t> upstream_cell_count_high;
+    CellVector<double> upstream_area_m2;
 
     std::int64_t downstreamCell(std::uint64_t cell) const
     {
         return Hydrology::downstreamCell(this->source.columns, cell,
                                          this->directions[std::size_t(cell)]);
     }
+    std::uint64_t upstreamCellCount(std::uint64_t cell) const
+    {
+        const std::uint64_t low = this->upstream_cell_count[std::size_t(cell)];
+        if (this->upstream_cell_count_high.empty()) return low;
+        const std::map<std::uint64_t, std::uint32_t>::const_iterator high =
+            this->upstream_cell_count_high.find(cell);
+        return high == this->upstream_cell_count_high.end()
+            ? low : low | std::uint64_t(high->second) << 32;
+    }
+    // The terrain with all depressions filled.
+    const CellVector<float> &filledElevations() const
+    {
+        return this->separate_filled_elevations_m.empty()
+            ? this->conditioned_elevations_m : this->separate_filled_elevations_m;
+    }
     float potentialFillDepth(std::uint64_t cell) const
     {
-        const std::vector<float> &filled = this->separate_filled_elevations_m.empty()
-            ? this->conditioned_elevations_m : this->separate_filled_elevations_m;
+        const CellVector<float> &filled = filledElevations();
         return filled[std::size_t(cell)] - this->source.elevations_m[std::size_t(cell)];
     }
     float breachCutDepth(std::uint64_t cell) const
@@ -142,9 +166,10 @@ void analyzeCompact(CompactAnalysis &result, const AnalysisOptions &options = {}
                     const std::atomic<bool> *cancel_requested = nullptr);
 
 // dryD8Downstream() with one byte per cell; see downstreamCell().
-std::vector<std::uint8_t> dryD8Directions(const ElevationGrid &grid,
-                                          bool reject_interior_nodata = true,
-                                          const std::atomic<bool> *cancel_requested = nullptr);
+CellVector<std::uint8_t> dryD8Directions(const ElevationGrid &grid,
+                                         bool reject_interior_nodata = true,
+                                         const std::atomic<bool> *cancel_requested = nullptr,
+                                         const CellStoragePointer &storage = nullptr);
 
 // Dry D8 links of the UNMODIFIED DEM (no fill, no breach), identical to
 // analyze(grid, {fill_depressions=false, breach_depressions=false,
@@ -167,10 +192,11 @@ std::vector<std::uint8_t> delineateCatchment(const AnalysisResult &result,
 // This permits service callers to traverse memory-mapped persistent flow
 // rasters without reconstructing two entire in-memory 64-bit graph arrays.
 // outlet_valid must be derived from the saved contributing-cell count.
-std::vector<std::uint8_t> delineateCatchmentWithReader(
+CellVector<std::uint8_t> delineateCatchmentWithReader(
     std::uint32_t columns, std::uint32_t rows, std::uint64_t outlet_index,
     bool outlet_valid, const std::function<std::int64_t(std::uint64_t)> &downstream_at,
-    const std::atomic<bool> *cancel_requested = nullptr);
+    const std::atomic<bool> *cancel_requested = nullptr,
+    const CellStoragePointer &storage = nullptr);
 
 // Centre-of-cell for an index in the grid, in the grid's native CRS.
 void cellCoordinate(const ElevationGrid &grid, std::uint64_t index,

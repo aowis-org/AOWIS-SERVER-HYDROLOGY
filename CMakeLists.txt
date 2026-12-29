@@ -45,6 +45,7 @@ endif()
 
 add_library(aowis-hydrology-core STATIC
     src/core/analysis.cpp
+    src/core/cell_storage.cpp
     src/core/parallel.h
     src/core/priority_flood.h
     src/core/priority_flood.cpp
@@ -80,6 +81,7 @@ add_library(aowis-hydrology-core STATIC
     include/aowis/hydrology/depression_hierarchy.h
     include/aowis/hydrology/geometry.h
     include/aowis/hydrology/analysis.h
+    include/aowis/hydrology/cell_storage.h
     include/aowis/hydrology/flow_network.h
     include/aowis/hydrology/spatial_queries.h
 )
@@ -292,6 +294,11 @@ if(BUILD_TESTING)
     target_link_libraries(aowis-hydrology-core-test PRIVATE AOWIS::Hydrology)
     add_test(NAME aowis-hydrology-core COMMAND aowis-hydrology-core-test)
     set_tests_properties(aowis-hydrology-core PROPERTIES LABELS "hydrology;aowis")
+
+    add_executable(aowis-hydrology-cell-storage-test tests/test_cell_storage.cpp)
+    target_link_libraries(aowis-hydrology-cell-storage-test PRIVATE AOWIS::Hydrology)
+    add_test(NAME aowis-hydrology-cell-storage COMMAND aowis-hydrology-cell-storage-test)
+    set_tests_properties(aowis-hydrology-cell-storage PROPERTIES LABELS "hydrology;aowis")
 
     add_executable(aowis-hydrology-flow-network-test tests/test_flow_network.cpp)
     target_link_libraries(aowis-hydrology-flow-network-test PRIVATE AOWIS::Hydrology)

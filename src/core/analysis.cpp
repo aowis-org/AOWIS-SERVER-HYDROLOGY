@@ -20,6 +20,7 @@ constexpr int NeighborDx[8] = {1, 1, 0, -1, -1, -1, 0, 1};
 constexpr int NeighborDy[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 
 constexpr std::uint8_t Unassigned = 254; // flat cell without a route yet
+constexpr std::uint8_t InFlat = 253;     // the same, in the flat being routed
 
 bool validCell(const ElevationGrid &grid, std::uint64_t index)
 {
@@ -37,12 +38,12 @@ bool neighbor(const ElevationGrid &grid, std::uint64_t index, int direction,
     return true;
 }
 
-void validateGrid(const ElevationGrid &grid)
+void validateGrid(const ElevationGrid &grid, bool on_disk)
 {
     if (std::uint64_t(grid.columns) * grid.rows != grid.elevations_m.size())
         throw std::invalid_argument("Elevation array size differs from raster geometry");
     validateRasterGeometry(grid.geometry, grid.columns, grid.rows);
-    if (grid.elevations_m.size() > MaximumGridCells)
+    if (!on_disk && grid.elevations_m.size() > MaximumGridCells)
         throw std::invalid_argument("Raster exceeds the 32-bit cell index range");
 }
 
@@ -52,13 +53,14 @@ void validateGrid(const ElevationGrid &grid)
 // same-height plateaus without changing the elevations. A closed flat
 // depression keeps one deterministic sink per connected flat component.
 // Shared by analyze() and dryD8Downstream() so both produce identical links.
-void routeD8(const ElevationGrid &grid, const std::vector<float> &surface,
+void routeD8(const ElevationGrid &grid, const CellVector<float> &surface,
              bool reject_interior_nodata, std::uint32_t bands,
              const std::function<void()> &checkCancellation,
-             std::vector<std::uint8_t> &directions)
+             CellVector<std::uint8_t> &directions)
 {
     const std::uint64_t count = std::uint64_t(grid.columns) * grid.rows;
-    directions.assign(std::size_t(count), NoDownstream);
+    directions.clear();
+    directions.resize(std::size_t(count));
     const auto firstCell = [&grid, bands](std::uint32_t band)
     {
         return std::uint64_t(Internal::bandStart(band, bands, grid.rows)) * grid.columns;
@@ -72,7 +74,10 @@ void routeD8(const ElevationGrid &grid, const std::vector<float> &surface,
         {
             if ((index & 4095U) == 0) checkCancellation();
             if (!validCell(grid, index))
+            {
+                directions[std::size_t(index)] = NoDownstream;
                 continue;
+            }
             const std::uint64_t row = index / grid.columns;
             const std::uint64_t column = index % grid.columns;
             if (row != cached_row)
@@ -111,68 +116,67 @@ void routeD8(const ElevationGrid &grid, const std::vector<float> &surface,
                 best == NoDownstream && !touches_open_boundary ? Unassigned : best;
         }
     });
-    // Only cells beside an unrouted cell of their own height can start a route.
-    std::vector<std::vector<std::uint32_t>> band_seeds(bands);
-    Internal::inParallel(bands, [&](std::uint32_t band)
+    // One flat after the other, so that far apart parts of the terrain are not
+    // needed at the same time. First its cells and the routed cells of the same
+    // height around it, then the routes from there, nearest cells first.
+    std::queue<std::uint64_t> ready;
+    std::vector<std::uint64_t> outlets;
+    std::uint64_t steps = 0;
+    // Calls visit(neighbour, direction) for the neighbours at the same height.
+    const auto visitLevel = [&](std::uint64_t cell, const auto &visit)
     {
-        const std::uint64_t end = firstCell(band + 1);
-        for (std::uint64_t index = firstCell(band); index < end; ++index)
+        if ((++steps & 4095U) == 0) checkCancellation();
+        for (int direction = 0; direction < 8; ++direction)
         {
-            if ((index & 4095U) == 0) checkCancellation();
-            if (directions[std::size_t(index)] != Unassigned) continue;
-            for (int direction = 0; direction < 8; ++direction)
-            {
-                std::uint64_t adjacent = 0;
-                if (neighbor(grid, index, direction, &adjacent) && validCell(grid, adjacent) &&
-                    directions[std::size_t(adjacent)] != Unassigned &&
-                    surface[std::size_t(index)] == surface[std::size_t(adjacent)])
-                    band_seeds[band].push_back(std::uint32_t(adjacent));
-            }
-        }
-    });
-    std::vector<std::uint32_t> flat_seeds;
-    for (std::vector<std::uint32_t> &seeds : band_seeds)
-    {
-        flat_seeds.insert(flat_seeds.end(), seeds.begin(), seeds.end());
-        std::vector<std::uint32_t>().swap(seeds);
-    }
-    std::queue<std::uint64_t> flat_ready;
-    std::sort(flat_seeds.begin(), flat_seeds.end());
-    flat_seeds.erase(std::unique(flat_seeds.begin(), flat_seeds.end()), flat_seeds.end());
-    for (const std::uint32_t seed : flat_seeds) flat_ready.push(seed);
-    std::vector<std::uint32_t>().swap(flat_seeds);
-    const std::function<void()> routeFlats = [&]()
-    {
-        std::uint64_t steps = 0;
-        while (!flat_ready.empty())
-        {
-            if ((++steps & 4095U) == 0) checkCancellation();
-            const std::uint64_t current = flat_ready.front();
-            flat_ready.pop();
-            for (int direction = 0; direction < 8; ++direction)
-            {
-                std::uint64_t adjacent = 0;
-                if (!neighbor(grid, current, direction, &adjacent) ||
-                    directions[std::size_t(adjacent)] != Unassigned ||
-                    surface[std::size_t(current)] != surface[std::size_t(adjacent)])
-                    continue;
-                directions[std::size_t(adjacent)] = std::uint8_t((direction + 4) % 8);
-                flat_ready.push(adjacent);
-            }
+            std::uint64_t adjacent = 0;
+            if (neighbor(grid, cell, direction, &adjacent) &&
+                surface[std::size_t(cell)] == surface[std::size_t(adjacent)])
+                visit(adjacent, direction);
         }
     };
-    routeFlats();
-    // A remaining equal-height component cannot reach any strictly lower
-    // cell or any boundary: preserve one true internal sink at its first
-    // (row-major) cell, and route the rest of that component to the sink.
-    for (std::uint64_t index = 0; index < count; ++index)
+    for (std::uint64_t first = 0; first < count; ++first)
     {
-        if ((index & 4095U) == 0) checkCancellation();
-        if (directions[std::size_t(index)] != Unassigned)
-            continue;
-        directions[std::size_t(index)] = NoDownstream;
-        flat_ready.push(index);
-        routeFlats();
+        if ((first & 0xFFFFU) == 0) checkCancellation();
+        if (directions[std::size_t(first)] != Unassigned) continue;
+        outlets.clear();
+        directions[std::size_t(first)] = InFlat;
+        ready.push(first);
+        while (!ready.empty())
+        {
+            const std::uint64_t cell = ready.front();
+            ready.pop();
+            visitLevel(cell, [&](std::uint64_t adjacent, int)
+            {
+                std::uint8_t &direction = directions[std::size_t(adjacent)];
+                if (direction == Unassigned)
+                {
+                    direction = InFlat;
+                    ready.push(adjacent);
+                }
+                else if (direction != InFlat) outlets.push_back(adjacent);
+            });
+        }
+        // A flat without any outlet cannot reach a strictly lower cell or the
+        // boundary: it keeps one true internal sink at its first cell.
+        if (outlets.empty())
+        {
+            directions[std::size_t(first)] = NoDownstream;
+            outlets.push_back(first);
+        }
+        std::sort(outlets.begin(), outlets.end());
+        outlets.erase(std::unique(outlets.begin(), outlets.end()), outlets.end());
+        for (const std::uint64_t outlet : outlets) ready.push(outlet);
+        while (!ready.empty())
+        {
+            const std::uint64_t cell = ready.front();
+            ready.pop();
+            visitLevel(cell, [&](std::uint64_t adjacent, int direction)
+            {
+                if (directions[std::size_t(adjacent)] != InFlat) return;
+                directions[std::size_t(adjacent)] = std::uint8_t((direction + 4) % 8);
+                ready.push(adjacent);
+            });
+        }
     }
 }
 
@@ -225,7 +229,7 @@ struct GreaterBreachStep
 // so no invented epsilon gradient affects physical storage. Flat propagation
 // in the flow graph handles the resulting zero-gradient trench.
 void carveConstrainedBreaches(const ElevationGrid &grid,
-                             const std::vector<float> &original_fill,
+                             const CellVector<float> &original_fill,
                              const AnalysisOptions &options,
                              CompactAnalysis &result,
                              const std::vector<double> &row_areas, std::uint32_t bands,
@@ -233,7 +237,7 @@ void carveConstrainedBreaches(const ElevationGrid &grid,
 {
     // Only the dry D8 links of the source DEM are needed to find closed pits.
     // The interior NoData policy was already validated by analyze().
-    std::vector<std::uint8_t> unfilled_directions;
+    CellVector<std::uint8_t> unfilled_directions;
     routeD8(grid, grid.elevations_m, options.reject_interior_nodata, bands,
             checkCancellation, unfilled_directions);
     const std::uint32_t max_steps = options.maximum_breach_path_cells;
@@ -242,9 +246,9 @@ void carveConstrainedBreaches(const ElevationGrid &grid,
     // not allocated once per whole region times the number of steps.
     const std::uint32_t side = 2 * max_steps + 1;
     const std::size_t stride = std::size_t(side) * side;
-    std::vector<double> best(stride * (max_steps + 1),
-                             std::numeric_limits<double>::infinity());
-    std::vector<std::int64_t> parent(best.size(), -1);
+    const std::size_t states = stride * (max_steps + 1);
+    std::vector<double> best(states, std::numeric_limits<double>::infinity());
+    std::vector<std::int64_t> parent(states, -1);
     std::uint32_t candidates = 0;
     for (std::uint64_t sink = 0; sink < count; ++sink)
     {
@@ -371,7 +375,8 @@ void analyzeCompact(CompactAnalysis &result, const AnalysisOptions &options,
     const std::function<void()> checkCancellation = cancellationCheck(cancel_requested);
     checkCancellation();
     const ElevationGrid &grid = result.source;
-    validateGrid(grid);
+    validateGrid(grid, options.storage != nullptr);
+    result.directions = CellVector<std::uint8_t>(options.storage);
     const std::uint32_t bands = Internal::bandCount(options.bands, grid.columns, grid.rows);
     const std::uint64_t count = std::uint64_t(grid.columns) * grid.rows;
     // Geodesic cell areas are constant along a row and expensive (~2 us
@@ -397,12 +402,22 @@ void analyzeCompact(CompactAnalysis &result, const AnalysisOptions &options,
     // The diagnostic fill is always calculated from source elevation, never
     // from a breached or routed surface. That keeps physical storage metrics
     // comparable across all conditioning modes.
-    const auto fill = [&](const std::vector<float> &surface)
+    std::uint32_t flood_bands = bands;
+    std::uint32_t floods_at_once = bands;
+    if (options.storage)
+    {
+        // A flood jumps back and forth, so the bands worked on have to fit
+        // into memory: terrain, levels, exits and the queue.
+        constexpr double flood_bytes_per_cell = 16.0;
+        flood_bands = std::max(options.bands, Internal::bandCountFor(options.storage->memoryBytes() / 2,
+            flood_bytes_per_cell, floods_at_once, grid.columns, grid.rows));
+    }
+    const auto fill = [&](const CellVector<float> &surface)
     {
         return Internal::priorityFlood(surface, grid.columns, grid.rows,
-            !options.reject_interior_nodata, bands, checkCancellation);
+            !options.reject_interior_nodata, flood_bands, floods_at_once, options.storage, checkCancellation);
     };
-    std::vector<float> filled = fill(grid.elevations_m);
+    CellVector<float> filled = fill(grid.elevations_m);
     if (options.fill_depressions && !options.breach_depressions)
         result.conditioned_elevations_m = std::move(filled); // one surface serves both
     else
@@ -447,9 +462,13 @@ void analyzeCompact(CompactAnalysis &result, const AnalysisOptions &options,
     routeD8(grid, result.conditioned_elevations_m, options.reject_interior_nodata, bands,
             checkCancellation, result.directions);
 
-    result.upstream_cell_count.assign(std::size_t(count), 0);
-    result.upstream_area_m2.assign(std::size_t(count), 0.0);
-    std::vector<std::uint8_t> inbound_count(std::size_t(count), 0);
+    result.upstream_cell_count = CellVector<std::uint32_t>(options.storage);
+    result.upstream_cell_count.resize(std::size_t(count));
+    result.upstream_cell_count_high.clear();
+    result.upstream_area_m2 = CellVector<double>(options.storage);
+    result.upstream_area_m2.resize(std::size_t(count));
+    CellVector<std::uint8_t> inbound_count(options.storage);
+    inbound_count.resize(std::size_t(count));
     std::uint64_t valid_count = 0;
     for (std::uint64_t index = 0; index < count; ++index)
     {
@@ -480,8 +499,10 @@ void analyzeCompact(CompactAnalysis &result, const AnalysisOptions &options,
             const std::int64_t next = result.downstreamCell(index);
             if (next < 0)
                 break;
-            result.upstream_cell_count[std::size_t(next)] +=
-                result.upstream_cell_count[std::size_t(index)];
+            const std::uint64_t cells = std::uint64_t(result.upstream_cell_count[std::size_t(next)]) +
+                result.upstreamCellCount(index);
+            result.upstream_cell_count[std::size_t(next)] = std::uint32_t(cells);
+            if (cells >> 32 != 0) result.upstream_cell_count_high[std::uint64_t(next)] += std::uint32_t(cells >> 32);
             result.upstream_area_m2[std::size_t(next)] +=
                 result.upstream_area_m2[std::size_t(index)];
             if (--inbound_count[std::size_t(next)] != 0)
@@ -509,24 +530,26 @@ AnalysisResult analyze(const ElevationGrid &grid, const AnalysisOptions &options
         result.breach_cut_depth_m[index] = compact.breachCutDepth(index);
         result.downstream[index] = compact.downstreamCell(index);
     }
-    result.upstream_cell_count.assign(compact.upstream_cell_count.begin(),
-                                      compact.upstream_cell_count.end());
+    result.upstream_cell_count.resize(count);
+    for (std::size_t index = 0; index < count; ++index)
+        result.upstream_cell_count[index] = compact.upstreamCellCount(index);
     result.upstream_area_m2 = std::move(compact.upstream_area_m2);
     result.conditioned_elevations_m = std::move(compact.conditioned_elevations_m);
     result.source = std::move(compact.source);
     return result;
 }
 
-std::vector<std::uint8_t> dryD8Directions(const ElevationGrid &grid,
-                                          bool reject_interior_nodata,
-                                          const std::atomic<bool> *cancel_requested)
+CellVector<std::uint8_t> dryD8Directions(const ElevationGrid &grid,
+                                         bool reject_interior_nodata,
+                                         const std::atomic<bool> *cancel_requested,
+                                         const CellStoragePointer &storage)
 {
     const std::function<void()> checkCancellation = cancellationCheck(cancel_requested);
     checkCancellation();
-    validateGrid(grid);
+    validateGrid(grid, storage != nullptr);
     if (reject_interior_nodata)
         rejectInteriorNoData(grid, checkCancellation);
-    std::vector<std::uint8_t> directions;
+    CellVector<std::uint8_t> directions(storage);
     routeD8(grid, grid.elevations_m, reject_interior_nodata,
             Internal::bandCount(0, grid.columns, grid.rows), checkCancellation, directions);
     return directions;
@@ -536,7 +559,7 @@ std::vector<std::int64_t> dryD8Downstream(const ElevationGrid &grid,
                                           bool reject_interior_nodata,
                                           const std::atomic<bool> *cancel_requested)
 {
-    const std::vector<std::uint8_t> directions =
+    const CellVector<std::uint8_t> directions =
         dryD8Directions(grid, reject_interior_nodata, cancel_requested);
     std::vector<std::int64_t> downstream(directions.size());
     for (std::size_t index = 0; index < directions.size(); ++index)
@@ -544,10 +567,10 @@ std::vector<std::int64_t> dryD8Downstream(const ElevationGrid &grid,
     return downstream;
 }
 
-std::vector<std::uint8_t> delineateCatchmentWithReader(
+CellVector<std::uint8_t> delineateCatchmentWithReader(
     std::uint32_t columns, std::uint32_t rows, std::uint64_t outlet_index,
     bool outlet_valid, const std::function<std::int64_t(std::uint64_t)> &downstream_at,
-    const std::atomic<bool> *cancel_requested)
+    const std::atomic<bool> *cancel_requested, const CellStoragePointer &storage)
 {
     const std::uint64_t count = std::uint64_t(columns) * rows;
     if (columns < 2 || rows < 2 || outlet_index >= count || !outlet_valid ||
@@ -555,7 +578,8 @@ std::vector<std::uint8_t> delineateCatchmentWithReader(
         throw std::invalid_argument("Catchment outlet lies outside the valid DEM");
     if (cancel_requested && cancel_requested->load())
         throw std::runtime_error("Catchment task canceled");
-    std::vector<std::uint8_t> mask(std::size_t(count), 0);
+    CellVector<std::uint8_t> mask(storage);
+    mask.resize(std::size_t(count));
     std::queue<std::uint64_t> frontier;
     mask[std::size_t(outlet_index)] = 1;
     frontier.push(outlet_index);

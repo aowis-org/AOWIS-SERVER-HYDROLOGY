@@ -17,6 +17,8 @@ struct AnalysisService::StormRun
     QString storm_id;
     QString place_id;
     QJsonObject settings;
+    bool allow_chunks = false;
+    bool in_chunks = false;
     QString stage = QStringLiteral("queued");
     QString job_id;
     QString scenario_id;

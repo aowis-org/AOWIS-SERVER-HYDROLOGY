@@ -384,6 +384,89 @@ void testRestart()
     }
 }
 
+// A storm that does not fit into the free memory is calculated in chunks, with the
+// same result, but only if that is allowed.
+void testChunks()
+{
+    Terrain terrain;
+    QTemporaryDir normal_folder, small_folder;
+    ServiceConfig config = configuration(normal_folder.path(), terrain);
+    config.maximum_cells = 0;
+    AnalysisService normal(config);
+    config.output_directory = small_folder.path();
+    config.maximum_memory_bytes = 70000000; // 6 MB more than is always needed
+    AnalysisService small(config);
+    QString error;
+    assert(normal.initialize(&error) && small.initialize(&error));
+
+    QJsonObject request = settings("Small");
+    const QString fitting = idOf(create(small, request));
+    assert(small.stormEstimate(fitting, &error).value("feasible").toBool());
+    assert(small.stormEstimate(fitting, &error).value("chunks").isNull());
+    calculate(small, fitting);
+
+    request = settings("Large", 150.0);
+    request.insert("geometry", area(8.0, 50.0, 0.3));
+    const QString normal_id = idOf(create(normal, request));
+    const QString id = idOf(create(small, request));
+    const QJsonObject expected = resultOf(calculate(normal, normal_id));
+
+    const QJsonObject estimate = small.stormEstimate(id, &error);
+    assert(!estimate.value("feasible").toBool() && estimate.value("obstacle") == "memory");
+    const QJsonObject chunks = estimate.value("chunks").toObject();
+    assert(chunks.value("feasible").toBool());
+    assert(chunks.value("seconds").toDouble() > 0.0);
+    assert(chunks.value("disk_bytes").toDouble() > estimate.value("disk_bytes").toDouble());
+    assert(small.calculateStorm(id, &error).isEmpty() && error.startsWith("Storm needs chunks"));
+    assert(stateOf(small.storm(id, &error)) == "not_calculated");
+
+    terrain.hold = true;
+    const QJsonObject started = small.calculateStorm(id, &error, true);
+    assert(error.isEmpty() && stateOf(started) == "calculating");
+    eventually([&]
+    {
+        return small.storm(id, &error).value("calculation").toObject().value("in_chunks").toBool();
+    });
+    terrain.hold = false;
+    const QJsonObject storm = waitUntilIdle(small, id);
+    assert(stateOf(storm) == "ready");
+    const QJsonObject result = resultOf(storm);
+    const QString job = result.value("job_id").toString(), scenario = result.value("scenario_id").toString();
+    const QString normal_job = expected.value("job_id").toString();
+    const QString normal_scenario = expected.value("scenario_id").toString();
+    const QJsonObject files = small.job(job).value("artifact_integrity").toObject();
+    const QJsonObject normal_files = normal.job(normal_job).value("artifact_integrity").toObject();
+    assert(files.size() == normal_files.size());
+    for (const QString &name : files.keys()) // the basins are numbered differently
+        if (name != "basins.aowbin") assert(files.value(name) == normal_files.value(name));
+    assert(small.job(job).value("basin_count") == normal.job(normal_job).value("basin_count"));
+
+    const auto bytesOf = [](const AnalysisService &service, const QString &job_id, const QString &scenario_id)
+    {
+        QString problem;
+        const QByteArray depth = service.staticInundationDepthWindow(job_id, scenario_id, 200, 200, 300, 300, &problem);
+        assert(problem.isEmpty() && depth.size() == 360000);
+        return depth;
+    };
+    assert(bytesOf(small, job, scenario) == bytesOf(normal, normal_job, normal_scenario));
+    assert(result.value("reconstructed_volume_m3") == expected.value("reconstructed_volume_m3"));
+
+    // What is calculated later needs no confirmation.
+    const auto flowOf = [](AnalysisService &service, const QString &job_id, const QString &scenario_id)
+    {
+        QString problem;
+        service.startStormFlow(job_id, scenario_id, &problem);
+        eventually([&]
+        { return service.stormFlowStatus(job_id, scenario_id, &problem).value("state") == "completed"; });
+        return service.stormFlowWindow(job_id, scenario_id, AnalysisService::FlowLayer::Volume,
+                                       200, 200, 300, 300, &problem);
+    };
+    assert(flowOf(small, job, scenario) == flowOf(normal, normal_job, normal_scenario));
+    // Only results are left on the disk.
+    for (const QString &name : QDir(small_folder.path() + "/" + job).entryList(QDir::Files | QDir::Hidden))
+        assert(!name.startsWith(".cells"));
+}
+
 // Readers keep reading while results are replaced and deleted. A read either
 // returns the complete window or an error, and no files are left behind.
 void testReadersDuringRemoval()
@@ -442,5 +525,6 @@ int main(int argc, char **argv)
     testRunningCalculations();
     testRestart();
     testReadersDuringRemoval();
+    testChunks();
     return 0;
 }

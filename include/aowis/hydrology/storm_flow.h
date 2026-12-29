@@ -48,16 +48,18 @@ struct StormFlowInput
     double duration_seconds = 0.0;
     // Bands calculated at the same time; 0 chooses. Never changes the result.
     std::uint32_t bands = 0;
+    // Keeps the working arrays and the result on the disk.
+    CellStoragePointer storage;
 };
 
 struct StormFlow
 {
     // Runoff of the storm that passes each cell in total, including its own.
     // Nothing is held back in ponds or lost on the way: an upper value.
-    std::vector<double> volume_m3;
+    CellVector<double> volume_m3;
     // Rough estimate of the mean speed in the cross-section at the peak. Zero
     // where there is no stream, no water or no measurable slope.
-    std::vector<float> speed_m_s;
+    CellVector<float> speed_m_s;
     double stream_area_m2 = 0.0;
 };
 

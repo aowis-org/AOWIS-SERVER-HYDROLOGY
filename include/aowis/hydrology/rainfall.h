@@ -24,10 +24,11 @@ struct RainfallScenario
 
 struct RainfallRunoff
 {
-    // Dense row-major arrays on exactly the elevation grid's footprint.
+    // Dense row-major arrays on exactly the elevation grid's footprint, stored
+    // like the elevations.
     // NoData cells are zero, never represented as fabricated catchment area.
-    std::vector<float> covered_fraction;
-    std::vector<double> runoff_volume_m3;
+    CellVector<float> covered_fraction;
+    CellVector<double> runoff_volume_m3;
     std::uint64_t wet_cells = 0;
     double covered_area_m2 = 0.0;
     double gross_rainfall_volume_m3 = 0.0;

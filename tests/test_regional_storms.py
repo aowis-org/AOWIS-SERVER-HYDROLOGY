@@ -523,9 +523,12 @@ class RegionalStormTests(unittest.TestCase):
         path = self.storm(-170, 0, 170, 80)
         estimate = self.json(200, "GET", path + "/estimate")
         self.assertFalse(estimate["feasible"])
-        self.assertIn(estimate["obstacle"], ("cells", "memory", "disk"))
-        problem = self.json(409, "POST", path + "/calculation")["error"]
-        self.assertTrue(problem.startswith("Storm too large"), problem)
+        self.assertEqual(estimate["obstacle"], "memory")
+        self.assertFalse(estimate["chunks"]["feasible"])
+        for body in (None, {"allow_chunks": True}):
+            problem = self.json(409, "POST", path + "/calculation", body)["error"]
+            self.assertTrue(problem.startswith("Storm too large"), problem)
+        self.json(400, "POST", path + "/calculation", {"allow_chunks": "yes"})
         self.assertEqual(self.map_server.requests, [])
         self.assertEqual(self.json(200, "GET", path)["state"], "not_calculated")
 

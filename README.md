@@ -237,7 +237,8 @@ remain independently controlled. Embedded builds with
 
 `max_cells` limits the size of each terrain analysis. Zero (the default) allows what
 fits into the free memory; storms additionally check memory and disk space before they
-start, see [large areas](docs/SAVED_STORMS.md#large-areas). The independent
+start, see [large areas](docs/SAVED_STORMS.md#large-areas). Storms that need more memory
+than there is can be calculated in chunks, with temporary files on the disk. The independent
 `max_active_terrain_cells` guard controls the **sum of cells in dispatched
 terrain workers** (zero inherits `max_cells`; explicit values from 4).
 An analysis larger than this running-cell budget is rejected before creating

@@ -96,7 +96,7 @@ void testIndex(bool utm)
         [&finished](double done) { if (done == 1.0) ++finished; });
     assert(finished == 1);
     std::vector<std::uint8_t> bytes;
-    for (const std::vector<StoredWaterwayCell> &block : data.blocks)
+    for (const CellVector<StoredWaterwayCell> &block : data.blocks)
         for (const StoredWaterwayCell &cell : block) bytes.insert(bytes.end(), cell.begin(), cell.end());
     const double minimum = data.layout.minimum_area_m2;
     assert(minimum == waterwayIndexMinimumArea(geometry, Columns, Rows));

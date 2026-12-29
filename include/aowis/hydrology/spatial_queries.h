@@ -36,7 +36,7 @@ struct WatershedBoundary
 // Disconnected / diagonal-touching cell sets become independent polygons.
 // The vertex budget avoids exporting an unbounded GeoJSON boundary.
 WatershedBoundary polygonizeCatchment(const ElevationGrid &grid,
-    const std::vector<std::uint8_t> &catchment_mask,
+    const CellVector<std::uint8_t> &catchment_mask,
     std::uint64_t maximum_boundary_edges = 100000);
 
 // The boundary of one catchment for drawing it, at any grid size.
@@ -58,7 +58,7 @@ struct CatchmentOutline
 // touch each other at least at a corner. Needs no memory per boundary edge
 // and simplifies only what exceeds maximum_vertices (at least 16).
 CatchmentOutline outlineCatchment(const ElevationGrid &grid,
-    std::vector<std::uint8_t> catchment_mask,
+    CellVector<std::uint8_t> catchment_mask,
     std::size_t maximum_vertices = 10000,
     const std::atomic<bool> *cancel_requested = nullptr);
 

@@ -30,7 +30,7 @@ struct BasinRedistributionState
 
 struct RunoffRedistribution
 {
-    std::vector<BasinRedistributionState> basins;
+    CellVector<BasinRedistributionState> basins;
     double generated_runoff_m3 = 0.0;
     double basin_storage_m3 = 0.0; // roots only; no double-counting
     double direct_boundary_outflow_m3 = 0.0;
@@ -69,7 +69,7 @@ enum class SiblingAllocationPolicy
 RunoffRedistribution redistributeRunoffWithSiblingPolicy(
     const ElevationGrid &original_dem,
     const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3,
+    const CellVector<double> &runoff_volume_m3,
     SiblingAllocationPolicy policy,
     const std::atomic<bool> *cancel_requested = nullptr);
 
@@ -99,7 +99,7 @@ struct SiblingAllocationSensitivity
 RunoffRedistribution redistributeRunoffWithSiblingOrder(
     const ElevationGrid &original_dem,
     const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3,
+    const CellVector<double> &runoff_volume_m3,
     SiblingAllocationOrder order,
     const std::atomic<bool> *cancel_requested = nullptr);
 
@@ -110,7 +110,7 @@ RunoffRedistribution redistributeRunoffWithSiblingOrder(
 SiblingAllocationSensitivity assessSiblingAllocationSensitivity(
     const ElevationGrid &original_dem,
     const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3,
+    const CellVector<double> &runoff_volume_m3,
     const std::atomic<bool> *cancel_requested = nullptr);
 
 // All valid cells must have finite original elevations; every invalid DEM
@@ -123,14 +123,15 @@ SiblingAllocationSensitivity assessSiblingAllocationSensitivity(
 RunoffRedistribution redistributeRunoff(
     const ElevationGrid &original_dem,
     const DepressionHierarchy &hierarchy,
-    const std::vector<double> &runoff_volume_m3,
+    const CellVector<double> &runoff_volume_m3,
     const std::atomic<bool> *cancel_requested = nullptr);
 
 // Same, but works in the given raster instead of a copy (8 bytes per cell).
+// Working arrays and the result are stored like the runoff.
 RunoffRedistribution redistributeRunoff(
     const ElevationGrid &original_dem,
     const DepressionHierarchy &hierarchy,
-    std::vector<double> &&runoff_volume_m3,
+    CellVector<double> &&runoff_volume_m3,
     const std::atomic<bool> *cancel_requested = nullptr);
 
 } // namespace Aowis::Hydrology

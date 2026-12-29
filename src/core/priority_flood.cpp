@@ -7,6 +7,7 @@
 #include <limits>
 #include <numeric>
 #include <queue>
+#include <stdexcept>
 #include <utility>
 
 // Priority-Flood with a plain queue for cells inside depressions (Barnes et
@@ -27,6 +28,7 @@ constexpr int Dy[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 constexpr std::uint32_t Outside = 0;            // the exit through the edge of the grid
 constexpr std::uint32_t Unvisited = 0xFFFFFFFFU;
 
+// A cell, numbered within its band, or an exit.
 struct FloodCell
 {
     float level;
@@ -51,15 +53,15 @@ struct Pass
 
 struct Terrain
 {
-    const std::vector<float> &elevations;
+    const CellVector<float> &elevations;
     std::uint32_t columns;
     std::uint32_t rows;
     bool allow_holes;
 
-    bool atEdge(std::uint32_t index) const
+    bool atEdge(std::uint64_t index) const
     {
-        const std::uint32_t x = index % this->columns;
-        const std::uint32_t y = index / this->columns;
+        const std::uint32_t x = std::uint32_t(index % this->columns);
+        const std::uint32_t y = std::uint32_t(index / this->columns);
         if (x == 0 || y == 0 || x + 1 == this->columns || y + 1 == this->rows) return true;
         if (!this->allow_holes) return false;
         for (int direction = 0; direction < 8; ++direction)
@@ -107,7 +109,7 @@ struct Band
     std::uint32_t end_row = 0;
     std::uint32_t first_exit = 0; // number of its first own exit in the whole grid
     std::uint32_t exits = 0;      // without the outside
-    std::vector<Pass> passes;     // exits numbered over the whole grid
+    CellVector<Pass> passes;     // exits numbered over the whole grid
 
     std::uint32_t wholeGrid(std::uint32_t exit) const
     {
@@ -116,26 +118,31 @@ struct Band
 };
 
 // Fills levels and exits (numbered within the band) of the rows of the band.
-void floodBand(const Terrain &terrain, Band &band, std::vector<float> &levels,
-               std::vector<std::uint32_t> &exits, const std::function<void()> &checkCancellation)
+void floodBand(const Terrain &terrain, Band &band, CellVector<float> &all_levels,
+               CellVector<std::uint32_t> &all_exits, const std::function<void()> &checkCancellation)
 {
     const std::uint32_t columns = terrain.columns;
-    const std::uint32_t begin = band.first_row * columns;
-    const std::uint32_t end = std::uint32_t(std::uint64_t(band.end_row) * columns);
+    const std::uint32_t rows = band.end_row - band.first_row;
+    if (std::uint64_t(rows) * columns >= Unvisited) throw std::length_error("Band of rows too large");
+    const std::uint32_t count = rows * columns;
+    const std::uint64_t begin = std::uint64_t(band.first_row) * columns;
+    const float *const elevations = terrain.elevations.data() + begin;
+    float *const levels = all_levels.data() + begin;
+    std::uint32_t *const exits = all_exits.data() + begin;
     const bool above = band.first_row > 0;
     const bool below = band.end_row < terrain.rows;
     std::priority_queue<FloodCell, std::vector<FloodCell>, Higher> frontier;
-    for (std::uint32_t index = begin; index < end; ++index)
+    for (std::uint32_t index = 0; index < count; ++index)
     {
         if ((index & 4095U) == 0) checkCancellation();
-        const float elevation = terrain.elevations[index];
+        const float elevation = elevations[index];
         levels[index] = elevation;
         exits[index] = Unvisited;
         if (!std::isfinite(elevation)) continue;
-        if (terrain.atEdge(index)) exits[index] = Outside;
-        else if (above && index - begin < columns) exits[index] = 1 + index - begin;
-        else if (below && end - index <= columns)
-            exits[index] = 1 + (above ? columns : 0) + (columns - (end - index));
+        if (terrain.atEdge(begin + index)) exits[index] = Outside;
+        else if (above && index < columns) exits[index] = 1 + index;
+        else if (below && count - index <= columns)
+            exits[index] = 1 + (above ? columns : 0) + (columns - (count - index));
         else continue;
         frontier.push({elevation, index});
     }
@@ -163,12 +170,12 @@ void floodBand(const Terrain &terrain, Band &band, std::vector<float> &levels,
         {
             const std::int64_t other_x = std::int64_t(x) + Dx[direction];
             const std::int64_t other_y = std::int64_t(y) + Dy[direction];
-            if (other_x < 0 || other_x >= columns || other_y < band.first_row || other_y >= band.end_row)
+            if (other_x < 0 || other_x >= columns || other_y < 0 || other_y >= rows)
                 continue;
             const std::uint32_t other = std::uint32_t(other_y * columns + other_x);
             if (exits[other] == Unvisited)
             {
-                const float elevation = terrain.elevations[other];
+                const float elevation = elevations[other];
                 if (!std::isfinite(elevation)) continue;
                 exits[other] = exit;
                 const float level = std::max(elevation, cell.level);
@@ -186,25 +193,30 @@ void floodBand(const Terrain &terrain, Band &band, std::vector<float> &levels,
 }
 
 // The level at which water gets from each exit to the outside.
-std::vector<float> exitLevels(std::uint32_t count, const std::vector<Pass> &passes,
+CellVector<float> exitLevels(std::uint32_t count, const CellVector<Pass> &passes,
                               const std::function<void()> &checkCancellation)
 {
-    std::vector<std::uint32_t> starts(std::size_t(count) + 1, 0);
+    const CellStoragePointer storage = passes.storage();
+    CellVector<std::uint64_t> starts(storage);
+    starts.resize(std::size_t(count) + 1);
     for (const Pass &pass : passes)
     {
-        ++starts[pass.first + 1];
-        ++starts[pass.second + 1];
+        ++starts[std::size_t(pass.first) + 1];
+        ++starts[std::size_t(pass.second) + 1];
     }
     std::partial_sum(starts.begin(), starts.end(), starts.begin());
-    std::vector<FloodCell> neighbours(passes.size() * 2); // index is the other exit
-    std::vector<std::uint32_t> next(starts.begin(), starts.end() - 1);
+    CellVector<FloodCell> neighbours(storage); // index is the other exit
+    neighbours.resize(passes.size() * 2);
+    CellVector<std::uint64_t> next(storage);
+    next.assign(starts.begin(), starts.end() - 1);
     for (const Pass &pass : passes)
     {
         neighbours[next[pass.first]++] = {pass.level, pass.second};
         neighbours[next[pass.second]++] = {pass.level, pass.first};
     }
     constexpr float unknown = std::numeric_limits<float>::infinity();
-    std::vector<float> levels(count, unknown);
+    CellVector<float> levels(storage);
+    levels.assign(count, unknown);
     std::priority_queue<FloodCell, std::vector<FloodCell>, Higher> frontier;
     levels[Outside] = -unknown;
     frontier.push({-unknown, Outside});
@@ -215,7 +227,7 @@ std::vector<float> exitLevels(std::uint32_t count, const std::vector<Pass> &pass
         const FloodCell exit = frontier.top();
         frontier.pop();
         if (exit.level > levels[exit.index]) continue;
-        for (std::uint32_t at = starts[exit.index]; at < starts[exit.index + 1]; ++at)
+        for (std::uint64_t at = starts[exit.index]; at < starts[std::size_t(exit.index) + 1]; ++at)
         {
             const FloodCell &other = neighbours[at];
             const float level = std::max(exit.level, other.level);
@@ -228,13 +240,15 @@ std::vector<float> exitLevels(std::uint32_t count, const std::vector<Pass> &pass
 }
 } // namespace
 
-std::vector<float> priorityFlood(const std::vector<float> &source,
+CellVector<float> priorityFlood(const CellVector<float> &source,
                                  std::uint32_t columns, std::uint32_t rows,
-                                 bool allow_holes, std::uint32_t band_count,
+                                 bool allow_holes, std::uint32_t band_count, std::uint32_t at_once,
+                                 const CellStoragePointer &storage,
                                  const std::function<void()> &checkCancellation)
 {
     const Terrain terrain{source, columns, rows, allow_holes};
     std::vector<Band> bands(band_count);
+    if (2ULL * columns * band_count >= Unvisited) throw std::length_error("Too many bands of rows");
     std::uint32_t exit_count = 1;
     for (std::uint32_t index = 0; index < band_count; ++index)
     {
@@ -244,20 +258,23 @@ std::vector<float> priorityFlood(const std::vector<float> &source,
         band.first_exit = exit_count;
         band.exits = columns * ((index > 0 ? 1U : 0U) + (index + 1 < band_count ? 1U : 0U));
         exit_count += band.exits;
+        band.passes = CellVector<Pass>(storage);
     }
-    std::vector<float> levels(source.size());
-    std::vector<std::uint32_t> exits(source.size());
-    inParallel(band_count, [&](std::uint32_t index)
+    CellVector<float> levels(storage);
+    levels.resize(source.size());
+    CellVector<std::uint32_t> exits(storage);
+    exits.resize(source.size());
+    inParallel(band_count, at_once, [&](std::uint32_t index)
     {
         floodBand(terrain, bands[index], levels, exits, checkCancellation);
     });
     if (band_count == 1) return levels;
 
-    std::vector<Pass> passes;
+    CellVector<Pass> passes(storage);
     for (Band &band : bands)
     {
         passes.insert(passes.end(), band.passes.begin(), band.passes.end());
-        std::vector<Pass>().swap(band.passes);
+        band.passes = CellVector<Pass>();
     }
     // Between the last row of a band and the first row of the next one.
     for (std::uint32_t index = 0; index + 1 < band_count; ++index)
@@ -279,8 +296,8 @@ std::vector<float> priorityFlood(const std::vector<float> &source,
             }
         }
     }
-    const std::vector<float> exit_levels = exitLevels(exit_count, passes, checkCancellation);
-    inParallel(band_count, [&](std::uint32_t index)
+    const CellVector<float> exit_levels = exitLevels(exit_count, passes, checkCancellation);
+    inParallel(band_count, at_once, [&](std::uint32_t index)
     {
         const Band &band = bands[index];
         const std::size_t end = std::size_t(band.end_row) * columns;

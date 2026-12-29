@@ -34,6 +34,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <limits>
@@ -66,6 +67,7 @@ struct JobRecord
     QString native_grid_topology = QStringLiteral("dem-sample-centres");
     TerrainBounds requested_bounds;
     std::uint32_t native_coarsening = 1;
+    bool allow_chunks = false;
     std::uint64_t sea_cells = 0;
     AnalysisOptions options;
     std::uint64_t conditioned_cells = 0;
@@ -328,7 +330,7 @@ QString writeRaster(const QString &path, std::uint64_t cells, const Value &value
 }
 
 template <typename T>
-QString writeRaster(const QString &path, const std::vector<T> &values,
+QString writeRaster(const QString &path, const CellVector<T> &values,
                     const std::atomic<bool> *cancel_requested)
 {
     return writeRaster<T>(path, values.size(),
@@ -354,21 +356,22 @@ std::uint64_t fillOpenSea(ElevationGrid &grid, const std::atomic<bool> &cancel_r
 {
     constexpr float visited = -std::numeric_limits<float>::infinity();
     std::uint64_t filled = 0;
-    std::vector<std::uint32_t> gap;
+    CellVector<std::uint64_t> gap(grid.elevations_m.storage());
     for (std::uint64_t first = 0; first < grid.elevations_m.size(); ++first)
     {
         if ((first & 0xFFFFFU) == 0) checkStopped(&cancel_requested);
         if (!std::isnan(grid.elevations_m[std::size_t(first)])) continue;
         std::uint64_t at_sea_level = 0;
         std::uint64_t surrounding = 0;
-        gap.assign(1, std::uint32_t(first));
+        gap.assign(1, first);
         grid.elevations_m[std::size_t(first)] = visited;
         for (std::size_t at = 0; at < gap.size(); ++at)
         {
             if ((at & 0xFFFFFU) == 0) checkStopped(&cancel_requested);
-            const std::uint32_t column = gap[at] % grid.columns;
-            const std::uint32_t row = gap[at] / grid.columns;
-            const auto look = [&](std::uint32_t neighbour)
+            const std::uint64_t cell = gap[at];
+            const std::uint64_t column = cell % grid.columns;
+            const std::uint64_t row = cell / grid.columns;
+            const auto look = [&](std::uint64_t neighbour)
             {
                 float &elevation = grid.elevations_m[std::size_t(neighbour)];
                 if (std::isnan(elevation))
@@ -382,13 +385,13 @@ std::uint64_t fillOpenSea(ElevationGrid &grid, const std::atomic<bool> &cancel_r
                     if (std::abs(elevation) <= 1.0f) ++at_sea_level;
                 }
             };
-            if (column > 0) look(gap[at] - 1);
-            if (column + 1 < grid.columns) look(gap[at] + 1);
-            if (row > 0) look(gap[at] - grid.columns);
-            if (row + 1 < grid.rows) look(gap[at] + grid.columns);
+            if (column > 0) look(cell - 1);
+            if (column + 1 < grid.columns) look(cell + 1);
+            if (row > 0) look(cell - grid.columns);
+            if (row + 1 < grid.rows) look(cell + grid.columns);
         }
         if (surrounding == 0 || at_sea_level * 2 < surrounding) continue;
-        for (const std::uint32_t cell : gap) grid.elevations_m[std::size_t(cell)] = 0.0f;
+        for (const std::uint64_t cell : gap) grid.elevations_m[std::size_t(cell)] = 0.0f;
         filled += gap.size();
     }
     return filled;
@@ -526,7 +529,7 @@ bool verifyPrimaryArtifacts(const QString &folder, std::uint32_t columns,
     const std::uint64_t cells = std::uint64_t(columns) * rows;
     // Validate manifest geometry before doing multiplication, I/O or hashing.
     if (columns < 2 || rows < 2 || columns > MaximumGridSide || rows > MaximumGridSide ||
-        cells > MaximumGridCells)
+        cells > MaximumLargeGridCells)
     {
         *reason = QStringLiteral("Invalid completed grid dimensions");
         return false;
@@ -644,7 +647,8 @@ QString basinUuid(const QString &job_id, std::uint64_t index)
 
 DepressionHierarchy loadHierarchy(const QString &folder, std::uint32_t columns,
                                   std::uint32_t rows,
-                                  const std::atomic<bool> *cancel_requested = nullptr)
+                                  const std::atomic<bool> *cancel_requested = nullptr,
+                                  const CellStoragePointer &storage = nullptr)
 {
     QFile file(QDir(folder).filePath(QStringLiteral("basins.aowbin")));
     const std::uint64_t cells = std::uint64_t(columns) * rows;
@@ -652,7 +656,8 @@ DepressionHierarchy loadHierarchy(const QString &folder, std::uint32_t columns,
     if (!file.open(QIODevice::ReadOnly) || file.size() < 41 ||
         std::uint64_t(file.size()) > maximum_bytes)
         throw std::runtime_error("Missing or oversized depression hierarchy archive");
-    std::vector<std::uint8_t> bytes(std::size_t(file.size()));
+    CellVector<std::uint8_t> bytes(storage);
+    bytes.resize(std::size_t(file.size()));
     std::size_t loaded = 0;
     while (loaded < bytes.size())
     {
@@ -663,17 +668,19 @@ DepressionHierarchy loadHierarchy(const QString &folder, std::uint32_t columns,
             throw std::runtime_error("Failed to read complete depression hierarchy archive");
         loaded += std::size_t(size);
     }
-    return decodeDepressionHierarchy(bytes, columns, rows);
+    return decodeDepressionHierarchy(bytes, columns, rows, storage);
 }
 
 ElevationGrid loadOriginalElevation(const QString &folder, const ElevationGrid &geometry,
-                                    const std::atomic<bool> *cancel_requested = nullptr)
+                                    const std::atomic<bool> *cancel_requested = nullptr,
+                                    const CellStoragePointer &storage = nullptr)
 {
     const std::uint64_t cells = std::uint64_t(geometry.columns) * geometry.rows;
     QFile file(QDir(folder).filePath(QStringLiteral("elevation.f32")));
     if (!file.open(QIODevice::ReadOnly) || file.size() != qint64(cells * 4))
         throw std::runtime_error("Missing or incomplete source elevation raster");
     ElevationGrid source = geometry;
+    source.elevations_m = CellVector<float>(storage);
     source.elevations_m.resize(std::size_t(cells));
     QByteArray buffer(32768, '\0');
     std::uint64_t cell = 0;
@@ -979,7 +986,7 @@ std::optional<StoredWaterwayIndex> storedWaterwayIndex(const QString &job_folder
     for (const QJsonValue value : manifest.value(QStringLiteral("level_cells")).toArray())
     {
         const double cells = value.toDouble(-1.0);
-        if (!(cells >= 0.0 && cells <= double(MaximumGridCells))) return std::nullopt;
+        if (!(cells >= 0.0 && cells <= double(MaximumLargeGridCells))) return std::nullopt;
         index.layout.level_cells.push_back(std::uint64_t(cells));
     }
     if (manifest.value(QStringLiteral("schema")).toString() != WaterwayIndexSchema ||
@@ -992,7 +999,8 @@ std::optional<StoredWaterwayIndex> storedWaterwayIndex(const QString &job_folder
 }
 
 void saveWaterwayIndex(const QString &job_folder, const ElevationGrid &grid,
-                       std::atomic<double> *progress, const std::atomic<bool> *cancel_requested)
+                       std::atomic<double> *progress, const std::atomic<bool> *cancel_requested,
+                       const CellStoragePointer &storage)
 {
     // About what reading takes of the time; the rest is writing.
     constexpr double reading = 0.8;
@@ -1000,13 +1008,13 @@ void saveWaterwayIndex(const QString &job_folder, const ElevationGrid &grid,
     const StoredFlowGraph graph(grid, job_folder);
     const WaterwayIndexData data = buildWaterwayIndex(grid.geometry, grid.columns, grid.rows,
         graph.downstream(), graph.upstreamArea(),
-        [&report](double done) { report(reading * done); }, cancel_requested);
+        [&report](double done) { report(reading * done); }, cancel_requested, storage);
     const QDir folder(job_folder);
     QSaveFile file(folder.filePath(WaterwayIndexFile));
     if (!file.open(QIODevice::WriteOnly)) throw std::runtime_error("Cannot create waterway index");
     QCryptographicHash hash(QCryptographicHash::Sha256);
     std::uint64_t written = 0;
-    for (const std::vector<StoredWaterwayCell> &block : data.blocks)
+    for (const CellVector<StoredWaterwayCell> &block : data.blocks)
     {
         checkStopped(cancel_requested);
         if (block.empty()) continue;
@@ -1112,7 +1120,8 @@ QJsonObject channelNetworkJson(const ChannelNetwork &network,
 } // namespace
 
 AnalysisService::AnalysisService(const ServiceConfig &config)
-    : config(config), calculation_speed(std::make_unique<Internal::CalculationSpeed>())
+    : config(config), calculation_speed(std::make_unique<Internal::CalculationSpeed>(Internal::TypicalSpeed)),
+      chunks_speed(std::make_unique<Internal::CalculationSpeed>(Internal::TypicalChunksSpeed))
 {
     this->move_workers.setMaxThreadCount(1);
     this->storm_workers.setMaxThreadCount(1);
@@ -1193,11 +1202,11 @@ AnalysisService::~AnalysisService()
 bool AnalysisService::initialize(QString *error)
 {
     if (this->config.maximum_cells != 0 &&
-        (this->config.maximum_cells < 4 || this->config.maximum_cells > MaximumGridCells))
+        (this->config.maximum_cells < 4 || this->config.maximum_cells > MaximumLargeGridCells))
     {
         if (error != nullptr)
             *error = QStringLiteral("max_cells must be 0 or between 4 and %1")
-                .arg(qulonglong(MaximumGridCells));
+                .arg(qulonglong(MaximumLargeGridCells));
         return false;
     }
     if (this->config.maximum_coupled_dem_cells < 4 ||
@@ -1209,11 +1218,11 @@ bool AnalysisService::initialize(QString *error)
     }
     if (this->config.max_active_terrain_cells != 0 &&
         (this->config.max_active_terrain_cells < 4 ||
-         this->config.max_active_terrain_cells > MaximumGridCells))
+         this->config.max_active_terrain_cells > MaximumLargeGridCells))
     {
         if (error != nullptr)
             *error = QStringLiteral("max_active_terrain_cells must be 0 or between 4 and %1")
-                .arg(qulonglong(MaximumGridCells));
+                .arg(qulonglong(MaximumLargeGridCells));
         return false;
     }
     if (this->config.max_concurrent_analyses < 1 ||
@@ -1270,6 +1279,8 @@ bool AnalysisService::initialize(QString *error)
     this->initialized = true;
     this->calculation_speed->load(QDir(this->config.output_directory).filePath(
         QStringLiteral("calculation-speed.json")));
+    this->chunks_speed->load(QDir(this->config.output_directory).filePath(
+        QStringLiteral("calculation-speed-chunks.json")));
     this->heavy_query_slots.release(this->config.max_concurrent_heavy_queries);
     QMutexLocker changes(&this->place_changes_mutex);
     for (const QSharedPointer<StoragePlace> &place : allPlaces()) openPlace(place);
@@ -1287,9 +1298,41 @@ double AnalysisService::freeMemoryBytes() const
         ? double(this->config.maximum_memory_bytes) : Internal::availableMemoryBytes();
 }
 
+bool AnalysisService::fitsIntoMemory(std::uint64_t cells, double bytes_per_cell) const
+{
+    const double memory = freeMemoryBytes();
+    return cells <= MaximumGridCells &&
+        (memory <= 0.0 || Internal::FixedMemoryBytes + bytes_per_cell * double(cells) <= memory);
+}
+
+void AnalysisService::requireMemory(std::uint64_t cells, double bytes_per_cell) const
+{
+    if (fitsIntoMemory(cells, bytes_per_cell)) return;
+    throw std::runtime_error(QStringLiteral(
+        "Not enough memory: this needs about %1 GB, but only %2 GB are free")
+        .arg(bytes_per_cell * double(cells) / 1.0e9, 0, 'f', 1)
+        .arg(freeMemoryBytes() / 1.0e9, 0, 'f', 1).toStdString());
+}
+
+CellStoragePointer AnalysisService::arrayStorage(const QString &folder, std::uint64_t cells,
+                                                 double bytes_per_cell) const
+{
+    if (fitsIntoMemory(cells, bytes_per_cell)) return nullptr;
+    // The rest is for what the operating system keeps of files.
+    const double memory = std::max(Internal::FixedMemoryBytes, freeMemoryBytes() / 2.0);
+    return std::make_shared<CellStorage>(std::filesystem::path(folder.toStdU16String()),
+                                         std::uint64_t(memory));
+}
+
+std::uint64_t AnalysisService::maximumTerrainCells(bool allow_chunks) const
+{
+    if (!allow_chunks) return maximumTerrainCells();
+    return this->config.maximum_cells != 0 ? this->config.maximum_cells : MaximumLargeGridCells;
+}
+
 std::uint64_t AnalysisService::maximumTerrainCells() const
 {
-    if (this->config.maximum_cells != 0) return this->config.maximum_cells;
+    if (this->config.maximum_cells != 0) return std::min(this->config.maximum_cells, MaximumGridCells);
     const double memory = freeMemoryBytes();
     if (memory <= 0.0) return MaximumGridCells;
     const double cells = (memory - Internal::FixedMemoryBytes) / Internal::MemoryBytesPerCell;
@@ -1393,6 +1436,9 @@ std::shared_ptr<const CachedBasinHierarchy> AnalysisService::cachedHierarchy(
         {
             const HeavyQuerySlot slot(this->heavy_query_slots, nullptr);
             if (!slot.acquired()) throw std::runtime_error(HeavyQueryBusy.toStdString());
+            // Decoded, and with its index by UUID.
+            constexpr double bytes_per_basin = 400.0;
+            requireMemory(job->basin_count, bytes_per_basin);
             loaded->hierarchy = loadHierarchy(jobDirectory(job->id),
                                               job->grid.columns, job->grid.rows);
             loaded->index_by_uuid.reserve(qsizetype(loaded->hierarchy.basins.size()));
@@ -1741,8 +1787,9 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         if (job->native_aligned)
         {
             const Clock::time_point geometry_started = Clock::now();
-            const std::uint64_t maximum = maximumTerrainCells();
-            const std::uint64_t limit = this->config.max_active_terrain_cells == 0
+            const std::uint64_t maximum = maximumTerrainCells(job->allow_chunks);
+            // That one stands for the memory of the analyses.
+            const std::uint64_t limit = this->config.max_active_terrain_cells == 0 || job->allow_chunks
                 ? maximum : std::min(maximum, this->config.max_active_terrain_cells);
             ElevationGrid geometry = resolveNativeTerrainGeometry(this->config.source,
                 job->requested_bounds, job->dataset, limit, job->cancelled, job->native_coarsening);
@@ -1754,13 +1801,16 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
             if (!writeManifest(job))
                 throw std::runtime_error("Could not persist native grid metadata");
         }
-        ElevationGrid source;
+        const std::uint64_t cells = std::uint64_t(job->grid.columns) * job->grid.rows;
+        const CellStoragePointer storage = job->allow_chunks
+            ? arrayStorage(jobDirectory(job->id), cells, Internal::MemoryBytesPerCell) : nullptr;
+        ElevationGrid source = job->grid;
+        source.elevations_m = CellVector<float>(storage);
         std::uint64_t reused_cells = 0;
         if (this->config.terrain_reader)
-            source = this->config.terrain_reader(job->grid, job->dataset, job->cancelled);
+            source = this->config.terrain_reader(source, job->dataset, job->cancelled);
         else
         {
-            source = job->grid;
             if (job->native_aligned) reused_cells = reuseElevations(job, source);
             source = readTerrain(this->config.source, std::move(source), job->dataset,
                                  job->cancelled, &fetch_metrics, job->native_aligned,
@@ -1830,7 +1880,6 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         enter_state(QStringLiteral("analyzing"));
         writeManifest(job);
         const Clock::time_point analysis_started = Clock::now();
-        const std::uint64_t cells = source.elevations_m.size();
         const QDir folder(jobDirectory(job->id));
         CompactAnalysis result;
         result.source = std::move(source);
@@ -1859,19 +1908,23 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
             DepressionHierarchy hierarchy;
             double milliseconds = 0.0;
         };
-        const auto findBasins = [&saved, &job]()
+        const auto findBasins = [&saved, &job, &storage]()
         {
             const Clock::time_point started = Clock::now();
             Basins basins;
-            basins.hierarchy = buildDepressionHierarchy(saved.source, true, &job->cancelled);
+            basins.hierarchy = storage
+                ? buildLargeDepressionHierarchy(saved.source, saved.filledElevations(), storage, &job->cancelled)
+                : buildDepressionHierarchy(saved.source, true, &job->cancelled);
             basins.milliseconds = std::chrono::duration<double, std::milli>(
                 Clock::now() - started).count();
             return basins;
         };
         std::future<Basins> basins_alongside;
-        if (basinsAlongside(cells))
+        if (!storage && basinsAlongside(cells))
             basins_alongside = std::async(std::launch::async, findBasins);
-        analyzeCompact(result, job->options, &job->cancelled);
+        AnalysisOptions options = job->options;
+        options.storage = storage;
+        analyzeCompact(result, options, &job->cancelled);
         record_stage(QStringLiteral("d8_analysis"), analysis_started);
         if (job->cancelled.load())
             throw std::runtime_error("Job canceled");
@@ -1901,7 +1954,7 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         save(QStringLiteral("upstream-area.f64"), double(),
             [&saved](std::uint64_t cell) { return saved.upstream_area_m2[std::size_t(cell)]; });
         save(QStringLiteral("upstream-count.u64"), std::uint64_t(),
-            [&saved](std::uint64_t cell) { return saved.upstream_cell_count[std::size_t(cell)]; });
+            [&saved](std::uint64_t cell) { return saved.upstreamCellCount(cell); });
         save(QStringLiteral("downstream.i64"), std::int64_t(),
             [&saved](std::uint64_t cell) { return saved.downstreamCell(cell); });
         for (std::future<void> &file : files) file.get();
@@ -1912,10 +1965,16 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         if (basins_alongside.valid()) basins = basins_alongside.get();
         else
         {
-            // The basins need only the elevations; release everything else first.
-            ElevationGrid elevations = std::move(result.source);
-            result = CompactAnalysis{};
-            result.source = std::move(elevations);
+            // The basins need only the elevations, large ones also those with all
+            // depressions filled; release everything else first.
+            CompactAnalysis elevations;
+            elevations.source = std::move(result.source);
+            if (storage)
+            {
+                elevations.conditioned_elevations_m = std::move(result.conditioned_elevations_m);
+                elevations.separate_filled_elevations_m = std::move(result.separate_filled_elevations_m);
+            }
+            result = std::move(elevations);
             basins = findBasins();
         }
         result = CompactAnalysis{};
@@ -1927,7 +1986,7 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         if (job->cancelled.load())
             throw std::runtime_error("Job canceled");
         const Clock::time_point basin_save_started = Clock::now();
-        const std::vector<std::uint8_t> encoded = encodeDepressionHierarchy(hierarchy);
+        const CellVector<std::uint8_t> encoded = encodeDepressionHierarchy(hierarchy, storage);
         QSaveFile archive(folder.filePath(QStringLiteral("basins.aowbin")));
         if (!archive.open(QIODevice::WriteOnly) ||
             archive.write(reinterpret_cast<const char *>(encoded.data()),
@@ -1945,7 +2004,7 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
         // After the memory of the analysis has been released, and while its files
         // are still in the memory of the operating system.
         const Clock::time_point index_started = Clock::now();
-        try { saveWaterwayIndex(folder.path(), job->grid, nullptr, &job->cancelled); }
+        try { saveWaterwayIndex(folder.path(), job->grid, nullptr, &job->cancelled, storage); }
         catch (const std::exception &)
         {
             // Rivers are shown without it, too; the next request for it tries again.
@@ -2047,7 +2106,7 @@ QString AnalysisService::submitJob(const AnalysisRequest &request,
         metres_per_degree * std::cos(latitude_radians) / request.resolution_m);
     const double rows_d = request.native_aligned ? 0.0 : std::ceil((request.north - request.south) *
         metres_per_degree / request.resolution_m);
-    const std::uint64_t maximum_cells = maximumTerrainCells();
+    const std::uint64_t maximum_cells = maximumTerrainCells(request.allow_chunks);
     if (!request.native_aligned &&
         (!std::isfinite(columns_d) || !std::isfinite(rows_d) ||
          columns_d < 2 || rows_d < 2 ||
@@ -2059,7 +2118,7 @@ QString AnalysisService::submitJob(const AnalysisRequest &request,
     // An individual job must be runnable under the aggregate terrain-cell
     // limit; reject before creating a job directory, rather than queueing a
     // task that can never be dispatched. Zero means "use maximum_cells".
-    const std::uint64_t active_cell_limit = this->config.max_active_terrain_cells == 0
+    const std::uint64_t active_cell_limit = this->config.max_active_terrain_cells == 0 || request.allow_chunks
         ? maximum_cells : this->config.max_active_terrain_cells;
     if (!request.native_aligned &&
         std::uint64_t(columns_d) * std::uint64_t(rows_d) > active_cell_limit)
@@ -2097,6 +2156,7 @@ QString AnalysisService::submitJob(const AnalysisRequest &request,
     job->dataset = dataset;
     job->native_aligned = request.native_aligned;
     job->native_coarsening = request.native_coarsening;
+    job->allow_chunks = request.allow_chunks;
     job->storm_terrain = storm_terrain;
     job->requested_bounds = {request.west, request.south, request.east, request.north};
     job->grid.columns = std::uint32_t(columns_d);
@@ -2416,11 +2476,16 @@ QByteArray AnalysisService::catchment(const QString &id, int x, int y, QString *
 QByteArray AnalysisService::catchmentImpl(const QString &id, int x, int y,
     const std::atomic<bool> *cancel_requested, QString *error) const
 {
-    const std::vector<std::uint8_t> mask = catchmentMask(id, x, y, cancel_requested, error);
+    const CellVector<std::uint8_t> mask = catchmentMask(id, x, y, cancel_requested, error);
+    if (!mask.empty() && !fitsIntoMemory(mask.size(), 1.0))
+    {
+        if (error != nullptr) *error = QStringLiteral("Not enough memory for the catchment mask; ask for its outline");
+        return {};
+    }
     return QByteArray(reinterpret_cast<const char *>(mask.data()), qsizetype(mask.size()));
 }
 
-std::vector<std::uint8_t> AnalysisService::catchmentMask(const QString &id, int x, int y,
+CellVector<std::uint8_t> AnalysisService::catchmentMask(const QString &id, int x, int y,
     const std::atomic<bool> *cancel_requested, QString *error) const
 {
     if (error != nullptr) error->clear();
@@ -2484,7 +2549,7 @@ std::vector<std::uint8_t> AnalysisService::catchmentMask(const QString &id, int 
             countValue(outlet_bytes.constData()) != 0,
             [mapped](std::uint64_t cell) {
                 return downstreamValue(reinterpret_cast<const char *>(mapped + cell * 8));
-            }, cancel_requested);
+            }, cancel_requested, arrayStorage(folder, cells, 1.5));
     }
     catch (const std::exception &ex)
     {
@@ -2496,7 +2561,7 @@ std::vector<std::uint8_t> AnalysisService::catchmentMask(const QString &id, int 
 QJsonObject AnalysisService::catchmentOutline(const QString &id, int x, int y,
     const std::atomic<bool> *cancel_requested, QString *error) const
 {
-    std::vector<std::uint8_t> mask = catchmentMask(id, x, y, cancel_requested, error);
+    CellVector<std::uint8_t> mask = catchmentMask(id, x, y, cancel_requested, error);
     if (mask.empty()) return {};
     const QSharedPointer<Job> item = completedJob(id, error);
     if (!item) return {};
@@ -2650,6 +2715,7 @@ QJsonObject AnalysisService::channelNetwork(const QString &id,
     {
         const HeavyQuerySlot slot(this->heavy_query_slots, nullptr);
         if (!slot.acquired()) throw std::runtime_error(HeavyQueryBusy.toStdString());
+        requireMemory(std::uint64_t(item->grid.columns) * item->grid.rows, 8.0);
         const StoredFlowGraph graph(item->grid, jobDirectory(id));
         return channelNetworkJson(extractChannelNetwork(item->grid.geometry,
             item->grid.columns, item->grid.rows, graph.downstream(), graph.upstreamArea(),
@@ -2709,7 +2775,8 @@ QJsonObject AnalysisService::watershedBoundary(const QString &id, int x, int y,
     if (error != nullptr && !error->isEmpty()) return {};
     try
     {
-        const std::vector<std::uint8_t> mask(mask_bytes.cbegin(), mask_bytes.cend());
+        CellVector<std::uint8_t> mask;
+        mask.assign(mask_bytes.cbegin(), mask_bytes.cend());
         const WatershedBoundary boundary = polygonizeCatchment(item->grid, mask, 100000);
         QJsonArray polygons;
         for (const WatershedPolygon &polygon : boundary.polygons)
@@ -2857,7 +2924,8 @@ void AnalysisService::runWaterwayIndexTask(const QSharedPointer<WaterwayIndexTas
         checkStopped(&task->cancelled);
         // Requested again just when it had been finished.
         if (!storedWaterwayIndex(jobDirectory(job->id)))
-            saveWaterwayIndex(jobDirectory(job->id), job->grid, &task->progress, &task->cancelled);
+            saveWaterwayIndex(jobDirectory(job->id), job->grid, &task->progress, &task->cancelled,
+                arrayStorage(jobDirectory(job->id), std::uint64_t(job->grid.columns) * job->grid.rows, 1.0));
     }
     catch (const std::exception &ex) { problem = QString::fromUtf8(ex.what()); }
     QMutexLocker locker(&this->waterway_index_tasks_mutex);
@@ -3280,8 +3348,10 @@ QJsonObject AnalysisService::createRainfallScenarioImpl(
         if (!slot.acquired())
             throw std::runtime_error(cancel_requested != nullptr
                 ? "Rainfall scenario canceled" : HeavyQueryBusy.toStdString());
+        const CellStoragePointer storage = arrayStorage(jobDirectory(id),
+            std::uint64_t(item->grid.columns) * item->grid.rows, Internal::RainfallMemoryBytesPerCell);
         const ElevationGrid source = loadOriginalElevation(
-            jobDirectory(id), item->grid, cancel_requested);
+            jobDirectory(id), item->grid, cancel_requested, storage);
         const RainfallRunoff result = calculateRainfallRunoff(source, scenario,
             std::numeric_limits<std::uint64_t>::max(), cancel_requested);
         if (cancel_requested != nullptr && cancel_requested->load())
@@ -3896,6 +3966,52 @@ std::array<std::uint8_t, Count> readCacheBytes(QFile &file)
     return bytes;
 }
 
+// A stored redistribution. Its header is checked when it is opened.
+class RedistributionFile
+{
+public:
+    RedistributionFile(const QString &path, const RedistributionArchiveIdentity &expected) : file(path)
+    {
+        if (!this->file.open(QIODevice::ReadOnly))
+            throw std::runtime_error("Redistribution cache not available");
+        this->archive_header = decodeRedistributionHeader(
+            readCacheBytes<RedistributionArchiveHeaderBytes>(this->file));
+        const RedistributionArchiveIdentity &stored = this->archive_header.identity;
+        if (stored.job_uuid != expected.job_uuid ||
+            stored.scenario_uuid != expected.scenario_uuid ||
+            stored.source_fingerprint != expected.source_fingerprint ||
+            stored.columns != expected.columns || stored.rows != expected.rows)
+            throw std::runtime_error("Redistribution cache is stale");
+        const std::uint64_t count = this->archive_header.basin_count;
+        if (count > std::uint64_t((std::numeric_limits<qint64>::max() -
+                qint64(RedistributionArchiveHeaderBytes)) / RedistributionArchiveRecordBytes) ||
+            this->file.size() != qint64(RedistributionArchiveHeaderBytes +
+                count * RedistributionArchiveRecordBytes))
+            throw std::runtime_error("Invalid redistribution cache length");
+    }
+
+    const RedistributionArchiveHeader &header() const { return this->archive_header; }
+
+    // Calls take(record) for the records from offset, as far as there are any.
+    template <typename Take>
+    void read(std::uint64_t offset, std::uint64_t limit, const Take &take)
+    {
+        const std::uint64_t count = this->archive_header.basin_count;
+        const std::uint64_t start = std::min(offset, count);
+        const std::uint64_t end = start + std::min(limit, count - start);
+        if (!this->file.seek(qint64(RedistributionArchiveHeaderBytes +
+                                    start * RedistributionArchiveRecordBytes)))
+            throw std::runtime_error("Cannot seek redistribution cache");
+        for (std::uint64_t index = start; index < end; ++index)
+            take(decodeRedistributionRecord(
+                readCacheBytes<RedistributionArchiveRecordBytes>(this->file), index, count));
+    }
+
+private:
+    QFile file;
+    RedistributionArchiveHeader archive_header;
+};
+
 struct CachedRedistributionPage
 {
     RedistributionArchiveHeader header;
@@ -3906,33 +4022,11 @@ CachedRedistributionPage loadRedistributionPage(
     const QString &path, const RedistributionArchiveIdentity &expected,
     int offset, int limit)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly))
-        throw std::runtime_error("Redistribution cache not available");
+    RedistributionFile file(path, expected);
     CachedRedistributionPage page;
-    page.header = decodeRedistributionHeader(
-        readCacheBytes<RedistributionArchiveHeaderBytes>(file));
-    const RedistributionArchiveIdentity &stored = page.header.identity;
-    if (stored.job_uuid != expected.job_uuid ||
-        stored.scenario_uuid != expected.scenario_uuid ||
-        stored.source_fingerprint != expected.source_fingerprint ||
-        stored.columns != expected.columns || stored.rows != expected.rows)
-        throw std::runtime_error("Redistribution cache is stale");
-    const std::uint64_t count = page.header.basin_count;
-    if (count > std::uint64_t((std::numeric_limits<qint64>::max() -
-            qint64(RedistributionArchiveHeaderBytes)) / RedistributionArchiveRecordBytes) ||
-        file.size() != qint64(RedistributionArchiveHeaderBytes +
-            count * RedistributionArchiveRecordBytes))
-        throw std::runtime_error("Invalid redistribution cache length");
-    const std::uint64_t start = std::min(std::uint64_t(offset), count);
-    const std::uint64_t end = std::min(start + std::uint64_t(limit), count);
-    if (!file.seek(qint64(RedistributionArchiveHeaderBytes +
-                          start * RedistributionArchiveRecordBytes)))
-        throw std::runtime_error("Cannot seek redistribution cache");
-    page.records.reserve(std::size_t(end - start));
-    for (std::uint64_t index = start; index < end; ++index)
-        page.records.push_back(decodeRedistributionRecord(
-            readCacheBytes<RedistributionArchiveRecordBytes>(file), index, count));
+    page.header = file.header();
+    file.read(std::uint64_t(offset), std::uint64_t(limit),
+        [&page](const RedistributionArchiveRecord &record) { page.records.push_back(record); });
     return page;
 }
 
@@ -3989,13 +4083,15 @@ void calculateAndCacheRedistribution(const QString &path,
                                      const QString &scenario_folder,
                                      const QJsonObject &manifest,
                                      const ElevationGrid &geometry,
+                                     const CellStoragePointer &storage,
                                      const std::atomic<bool> *cancel_requested)
 {
     const std::uint64_t cells = std::uint64_t(geometry.columns) * geometry.rows;
     QFile raster(QDir(scenario_folder).filePath(QStringLiteral("runoff.f64")));
     if (!raster.open(QIODevice::ReadOnly) || raster.size() != qint64(cells * 8))
         throw std::runtime_error("Missing or truncated rainfall scenario runoff raster");
-    std::vector<double> volume(std::size_t(cells), 0.0);
+    CellVector<double> volume(storage);
+    volume.resize(std::size_t(cells));
     QByteArray buffer(32768, '\0');
     std::uint64_t cell = 0;
     while (cell < cells)
@@ -4015,11 +4111,11 @@ void calculateAndCacheRedistribution(const QString &path,
     }
     if (cancel_requested != nullptr && cancel_requested->load())
         throw std::runtime_error("Runoff redistribution cancelled");
-    const ElevationGrid source = loadOriginalElevation(job_folder, geometry, cancel_requested);
+    const ElevationGrid source = loadOriginalElevation(job_folder, geometry, cancel_requested, storage);
     if (cancel_requested != nullptr && cancel_requested->load())
         throw std::runtime_error("Runoff redistribution cancelled");
     const DepressionHierarchy hierarchy = loadHierarchy(job_folder,
-        geometry.columns, geometry.rows, cancel_requested);
+        geometry.columns, geometry.rows, cancel_requested, storage);
     const RunoffRedistribution result = redistributeRunoff(source, hierarchy, std::move(volume),
                                                             cancel_requested);
     const double expected = manifest.value(QStringLiteral("effective_runoff_volume_m3")).toDouble();
@@ -4102,7 +4198,9 @@ QJsonObject AnalysisService::rainfallRedistributionImpl(
             if (!allow_calculation)
                 throw std::runtime_error("Redistribution result not ready; submit the calculation first");
             calculateAndCacheRedistribution(path, identity, folder, scenario_folder,
-                                             manifest, item->grid, cancel_requested);
+                                             manifest, item->grid,
+                arrayStorage(folder, std::uint64_t(item->grid.columns) * item->grid.rows,
+                             Internal::RedistributionMemoryBytesPerCell), cancel_requested);
             page = loadRedistributionPage(path, identity, offset, limit);
         }
         if (std::abs(page.header.summary.generated_runoff_m3 - expected_runoff) >
@@ -4569,7 +4667,7 @@ QJsonObject inundationTaskJson(const QString &job_id, const QString &scenario_id
 
 void calculateInundationCache(const QString &job_id, const QString &scenario_id,
                               const QString &job_folder, const QString &scenario_folder,
-                              const ElevationGrid &geometry,
+                              const ElevationGrid &geometry, const CellStoragePointer &storage,
                               const std::atomic<bool> *cancel_requested)
 {
     const QString fingerprint = inundationFingerprint(job_id, scenario_id, job_folder,
@@ -4577,30 +4675,27 @@ void calculateInundationCache(const QString &job_id, const QString &scenario_id,
     const RedistributionArchiveIdentity identity = redistributionIdentity(job_id,
         scenario_id, job_folder, scenario_folder, geometry.columns, geometry.rows);
     const DepressionHierarchy hierarchy = loadHierarchy(job_folder,
-        geometry.columns, geometry.rows, cancel_requested);
-    if (hierarchy.basins.size() > std::size_t(std::numeric_limits<int>::max()))
-        throw std::runtime_error("Too many basins for inundation reconstruction");
-    const CachedRedistributionPage cached = loadRedistributionPage(
-        inundationFile(scenario_folder, QStringLiteral("redistribution-v1.aowbin")),
-        identity, 0, int(hierarchy.basins.size()));
-    if (cached.header.basin_count != hierarchy.basins.size() ||
-        cached.records.size() != hierarchy.basins.size())
+        geometry.columns, geometry.rows, cancel_requested, storage);
+    RedistributionFile cached(
+        inundationFile(scenario_folder, QStringLiteral("redistribution-v1.aowbin")), identity);
+    if (cached.header().basin_count != hierarchy.basins.size())
         throw std::runtime_error("Inundation and redistribution basin counts disagree");
     const QJsonObject scenario = loadRainfallManifest(
         QDir(job_folder).filePath(QStringLiteral("rainfall-scenarios")), scenario_id);
     const double expected = scenario.value(QStringLiteral("effective_runoff_volume_m3")).toDouble();
-    if (std::abs(expected - cached.header.summary.generated_runoff_m3) >
+    if (std::abs(expected - cached.header().summary.generated_runoff_m3) >
         1e-7 * std::max(1.0, std::abs(expected)))
         throw std::runtime_error("Inundation source runoff total disagrees with scenario");
-    RunoffRedistribution redistribution = cached.header.summary;
-    redistribution.basins.reserve(cached.records.size());
-    for (std::size_t index = 0; index < cached.records.size(); ++index)
+    RunoffRedistribution redistribution = cached.header().summary;
+    redistribution.basins = CellVector<BasinRedistributionState>(storage);
+    redistribution.basins.reserve(hierarchy.basins.size());
+    cached.read(0, hierarchy.basins.size(), [&](const RedistributionArchiveRecord &record)
     {
-        if ((index & 4095U) == 0 && cancel_requested != nullptr && cancel_requested->load())
+        if ((record.state.basin_index & 4095U) == 0 && cancel_requested != nullptr && cancel_requested->load())
             throw std::runtime_error("Static inundation reconstruction canceled");
-        redistribution.basins.push_back(cached.records[index].state);
-    }
-    const ElevationGrid elevation = loadOriginalElevation(job_folder, geometry, cancel_requested);
+        redistribution.basins.push_back(record.state);
+    });
+    const ElevationGrid elevation = loadOriginalElevation(job_folder, geometry, cancel_requested, storage);
     StaticInundation result = reconstructStaticInundation(elevation, hierarchy,
         redistribution, std::numeric_limits<std::uint64_t>::max(), cancel_requested);
     if (cancel_requested != nullptr && cancel_requested->load())
@@ -4816,7 +4911,9 @@ void AnalysisService::calculateStaticInundation(
     if (!item) throw std::runtime_error("Unknown terrain job");
     const ScenarioPin pin(*this, id, scenario_uuid);
     calculateInundationCache(id, scenario_uuid, jobDirectory(id),
-        scenarioDirectory(id, scenario_uuid), item->grid, cancel_requested);
+        scenarioDirectory(id, scenario_uuid), item->grid,
+        arrayStorage(jobDirectory(id), std::uint64_t(item->grid.columns) * item->grid.rows,
+                     Internal::InundationMemoryBytesPerCell), cancel_requested);
 }
 
 void AnalysisService::runInundationTask(const QSharedPointer<InundationTask> &task)
@@ -4999,6 +5096,7 @@ QJsonObject flowJson(const QString &state, const QString &error, const QJsonObje
 
 void calculateFlowFiles(const QString &job_folder, const QString &scenario_folder,
                         const ElevationGrid &grid, double duration_seconds,
+                        const CellStoragePointer &storage,
                         const std::atomic<bool> *cancel_requested)
 {
     const std::uint64_t cells = std::uint64_t(grid.columns) * grid.rows;
@@ -5023,6 +5121,7 @@ void calculateFlowFiles(const QString &job_folder, const QString &scenario_folde
         return std::bit_cast<double>(qFromLittleEndian<quint64>(base + cell * 8));
     };
     input.duration_seconds = duration_seconds;
+    input.storage = storage;
     const StormFlow flow = calculateStormFlow(input, cancel_requested);
 
     using Layer = AnalysisService::FlowLayer;
@@ -5133,17 +5232,12 @@ void AnalysisService::runFlowTask(const QSharedPointer<FlowTask> &task)
         // Requested again just when it had been finished.
         if (finishedFlow(folder, item->grid).isEmpty())
         {
-            const double cells = double(item->grid.columns) * item->grid.rows;
-            const double free_memory = freeMemoryBytes();
-            if (free_memory > 0.0 && cells * StormFlowMemoryBytesPerCell > free_memory)
-                throw std::runtime_error(QStringLiteral(
-                    "Not enough memory for the storm flow: it needs about %1 GB, but only %2 GB are free")
-                    .arg(cells * StormFlowMemoryBytesPerCell / 1.0e9, 0, 'f', 1)
-                    .arg(free_memory / 1.0e9, 0, 'f', 1).toStdString());
+            const std::uint64_t cells = std::uint64_t(item->grid.columns) * item->grid.rows;
             const QJsonObject scenario = loadRainfallManifest(
                 scenarioDirectory(task->analysis_id, QString()), task->scenario_id);
             calculateFlowFiles(jobDirectory(task->analysis_id), folder, item->grid,
-                scenario.value(QStringLiteral("duration_seconds")).toDouble(), &task->cancelled);
+                scenario.value(QStringLiteral("duration_seconds")).toDouble(),
+                arrayStorage(folder, cells, StormFlowMemoryBytesPerCell), &task->cancelled);
         }
     }
     catch (const std::exception &ex) { problem = QString::fromUtf8(ex.what()); }

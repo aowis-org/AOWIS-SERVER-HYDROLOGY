@@ -25,6 +25,7 @@
 
 #include <memory>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -53,11 +54,15 @@ struct AnalysisRequest
     // Native lattice only: each cell is the mean of this many source samples
     // per axis (1..64). Larger cells make larger areas affordable.
     std::uint32_t native_coarsening = 1;
+    // Calculates terrain that does not fit into the free memory in chunks, with
+    // its large arrays on the disk. That takes longer.
+    bool allow_chunks = false;
 };
 
 namespace Internal
 {
 class CalculationSpeed;
+struct CalculationSize;
 class ElevationCache;
 struct StoredElevations;
 }
@@ -73,7 +78,8 @@ struct ServiceConfig
     SourceConfig source;
     QString output_directory;
     QString dataset = QStringLiteral("copernicus-glo30");
-    // Largest terrain analysis. Zero: whatever fits into the free memory.
+    // Largest terrain analysis. Zero: whatever fits into the free memory, or for
+    // storms calculated in chunks onto the disk.
     std::uint64_t maximum_cells = 0;
     // Memory to plan with instead of the free memory; zero measures it.
     std::uint64_t maximum_memory_bytes = 0;
@@ -302,8 +308,10 @@ public:
                                QString *error);
     bool deleteStorm(const QString &storm_id, QString *error);
     // Queues a calculation of the current settings. Does nothing when they are
-    // already calculated or being calculated.
-    QJsonObject calculateStorm(const QString &storm_id, QString *error);
+    // already calculated or being calculated. A storm that does not fit into the
+    // free memory is only calculated with allow_chunks: in chunks, which takes
+    // longer. Without it the error begins with "Storm needs chunks".
+    QJsonObject calculateStorm(const QString &storm_id, QString *error, bool allow_chunks = false);
     // Time, memory and disk space calculating the storm now would take. Does
     // not ask Map; the grid size follows from the known sample spacing.
     QJsonObject stormEstimate(const QString &storm_id, QString *error) const;
@@ -372,9 +380,9 @@ private:
                              const std::atomic<bool> *cancel_requested,
                              QString *error) const;
     // One byte per cell; empty after an error.
-    std::vector<std::uint8_t> catchmentMask(const QString &id, int x, int y,
-                                            const std::atomic<bool> *cancel_requested,
-                                            QString *error) const;
+    CellVector<std::uint8_t> catchmentMask(const QString &id, int x, int y,
+                                           const std::atomic<bool> *cancel_requested,
+                                           QString *error) const;
     QJsonObject catchmentOutline(const QString &id, int x, int y,
                                  const std::atomic<bool> *cancel_requested,
                                  QString *error) const;
@@ -441,15 +449,26 @@ private:
     // Returns whether the terrain had to be calculated for this run.
     bool prepareStormTerrain(const QSharedPointer<StormRun> &run);
     void learnSpeed(const QSharedPointer<StormRun> &run, bool new_terrain);
+    std::array<double, 7> expectedSeconds(const Internal::CalculationSize &size, bool terrain_ready,
+                                          bool in_chunks) const;
     double freeMemoryBytes() const;
+    bool fitsIntoMemory(std::uint64_t cells, double bytes_per_cell) const;
+    // Throws "Not enough memory".
+    void requireMemory(std::uint64_t cells, double bytes_per_cell) const;
+    // For the large arrays of a calculation: files in the folder, or nothing if
+    // they fit into the free memory.
+    CellStoragePointer arrayStorage(const QString &folder, std::uint64_t cells,
+                                    double bytes_per_cell) const;
+    std::uint64_t maximumTerrainCells(bool allow_chunks) const;
     QJsonObject stormEstimateJson(const QJsonObject &settings, const QString &reusable_terrain,
                                   const QString &place_id) const;
     // Only terrain in the same place, so that no place needs another one.
     QString reusableTerrainLocked(const QJsonObject &settings, const QString &place_id,
                                   bool moving_allowed = false) const;
-    void requireCapacity(const QJsonObject &settings, const QString &reusable_terrain,
-                         const QString &place_id) const;
-    void makeRoomForTerrain(const QJsonObject &settings, const QString &place_id) const;
+    // Throws if it cannot be calculated. Returns whether chunks are needed.
+    bool requireCapacity(const QJsonObject &settings, const QString &reusable_terrain,
+                         const QString &place_id, bool allow_chunks) const;
+    void makeRoomForTerrain(const QJsonObject &settings, const QString &place_id, bool in_chunks) const;
     QJsonObject stormProgress(const StormRun &run, const QJsonObject &terrain) const;
     void setStormStage(const QSharedPointer<StormRun> &run, const QString &stage);
     void finishStorm(const QSharedPointer<StormRun> &run, const QJsonObject &result,
@@ -514,6 +533,7 @@ private:
 
     ServiceConfig config;
     std::unique_ptr<Internal::CalculationSpeed> calculation_speed;
+    std::unique_ptr<Internal::CalculationSpeed> chunks_speed;
     mutable QMutex jobs_mutex;
     // Reserve scenario slots before CPU work, including synchronous callers.
     mutable QMutex rainfall_creation_mutex;

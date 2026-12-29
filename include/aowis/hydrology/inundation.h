@@ -39,8 +39,8 @@ struct StaticInundation
     bool allocation_assumed = false;
     // Populated ONLY when status == Available. Cell-centre water depth (m).
     // Dry cells are zero. These depths exclude runoff in transit.
-    std::vector<float> depth_m;
-    std::vector<BasinWaterSurface> surfaces;
+    CellVector<float> depth_m;
+    CellVector<BasinWaterSurface> surfaces;
     double reconstructed_volume_m3 = 0.0;
     double inundated_area_m2 = 0.0;
     std::uint64_t inundated_cells = 0;
@@ -50,7 +50,8 @@ struct StaticInundation
 // At an unformed merge, independently reconstructs the wet children and sets
 // allocation_assumed. At a formed merge, computes one connected pond surface.
 // If volume cannot be assigned consistently to either case, returns
-// UnresolvedPartialMerge with an EMPTY raster. Source DEM and redistribution must
+// UnresolvedPartialMerge with an EMPTY raster. The result is stored like the
+// elevations. Source DEM and redistribution must
 // describe the same analysis. An optional cell budget bounds memory and computation;
 // this is presently an in-process C++ API, not a persisted REST layer.
 StaticInundation reconstructStaticInundation(

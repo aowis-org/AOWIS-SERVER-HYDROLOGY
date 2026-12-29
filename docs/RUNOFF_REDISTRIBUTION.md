@@ -168,7 +168,8 @@ These requests require a configured Map server for the *initial* terrain-analysi
 
 - Invalid UUID, noncompleted analysis, invalid pagination, corrupt or missing raster/archive: the query fails rather than returning fabricated zeros.
 - DEM with any missing elevation: redistribution fails, including missing boundary pixels.
-- Large valid DEMs currently need in-memory source, dry-flow graph, routing accumulators and hierarchy; this operation is **not out-of-core**.
+- Source, dry-flow graph, routing accumulators and hierarchy are kept in memory, or in temporary files when the memory is short.
+- Each basin is visited twice, once from the leaves to the roots and once back, so the time grows with the number of basins and not with how deeply they are nested.
 - Asynchronous redistribution tasks have UUID task IDs and bounded background execution. The result is persisted as a derived, disposable binary cache separate from authoritative rainfall input and terrain source. REST GET never initiates a new long-running solve.
 - Static inundation REST depth windows now exist through a separate asynchronous task and derived depth cache. They represent standing-water estimates subject to the redistribution allocation assumption, not a hydraulic forecast. See [INUNDATION_SERVICE.md](INUNDATION_SERVICE.md), [STATIC_INUNDATION.md](STATIC_INUNDATION.md) and [SIBLING_ALLOCATION_SENSITIVITY.md](SIBLING_ALLOCATION_SENSITIVITY.md).
 

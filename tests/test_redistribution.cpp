@@ -36,6 +36,39 @@ bool equal(double left, double right)
     return std::abs(left - right) < 1e-7 * std::max(1.0, std::max(std::abs(left), std::abs(right)));
 }
 
+// One addition of water at a time, from a basin down into its children.
+double pour(const DepressionHierarchy &hierarchy, std::vector<double> &stored, std::uint64_t index, double water)
+{
+    const DepressionBasin &basin = hierarchy.basins[std::size_t(index)];
+    const double taken = std::min(water, std::max(0.0, basin.capacity_at_spill_m3 - stored[std::size_t(index)]));
+    double left = taken;
+    for (const std::uint64_t child : basin.child_indices)
+        left -= pour(hierarchy, stored, child, left);
+    stored[std::size_t(index)] += taken;
+    return taken;
+}
+
+void sameAsPouring(const DepressionHierarchy &hierarchy, const RunoffRedistribution &result)
+{
+    std::vector<double> stored(hierarchy.basins.size(), 0.0);
+    std::vector<double> overflow(hierarchy.basins.size(), 0.0);
+    for (std::size_t i = 0; i < stored.size(); ++i)
+    {
+        double water = result.basins[i].direct_inflow_m3;
+        for (const std::uint64_t child : hierarchy.basins[i].child_indices)
+        {
+            water += overflow[std::size_t(child)];
+            stored[i] += stored[std::size_t(child)];
+        }
+        overflow[i] = water - pour(hierarchy, stored, i, water);
+    }
+    for (std::size_t i = 0; i < stored.size(); ++i)
+    {
+        assert(equal(stored[i], result.basins[i].stored_in_subtree_m3));
+        assert(equal(overflow[i], result.basins[i].overflow_m3));
+    }
+}
+
 void balanced(const RunoffRedistribution &result)
 {
     assert(equal(result.generated_runoff_m3, result.basin_storage_m3 + result.total_boundary_outflow_m3));
@@ -144,6 +177,8 @@ int main()
         for (double &amount : storm) amount *= 2.0;
         const RunoffRedistribution doubled = redistributeRunoff(landscape, basins, storm);
         balanced(doubled);
+        sameAsPouring(basins, one_storm);
+        sameAsPouring(basins, doubled);
         assert(doubled.basin_storage_m3 + 0.001 >= one_storm.basin_storage_m3);
     }
 

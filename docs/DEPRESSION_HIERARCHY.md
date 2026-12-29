@@ -12,7 +12,7 @@ The hydrology core includes `depression_hierarchy.h` with a **raster-centre bath
 - For every basin: internal array index, parent/children, minimum cell/height, formation elevation, spill cell/height, exit-to-boundary flag, area and capacity at spill.
 - For each component, capacity is computed from cell-area-weighted heights on the **unmodified DEM**. The accumulator uses heights *relative to its minimum* to reduce catastrophic cancellation at large absolute elevations with shallow basins.
 - Missing terrain can be explicitly rejected (default) or treated as open terrain-data boundaries. Such open boundaries are **not** evidence of a real water outlet.
-- Cancellation is checked during preprocessing. Memory and sorting scale with the input cell count; the routine is *in-memory*, not yet out-of-core.
+- Cancellation is checked during preprocessing. Memory and sorting scale with the input cell count; the routine is *in-memory*. `buildLargeDepressionHierarchy()` gives the same basins, numbered differently, with its arrays in files; storms use it when they are [calculated in chunks](SAVED_STORMS.md#storms-larger-than-the-memory).
 - **Row-area memoization:** Raster cells in the same row share the same geographic
   ellipsoidal-polygon area, or the same representative UTM projection-scale
   area under this raster geometry contract. The hierarchy evaluates the

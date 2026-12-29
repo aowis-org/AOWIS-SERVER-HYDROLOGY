@@ -86,6 +86,7 @@ Api::Api(AnalysisService &service, const ServiceConfig &config, const QJsonObjec
             {QStringLiteral("max_concurrent_heavy_queries"), this->config.max_concurrent_heavy_queries},
             {QStringLiteral("saved_storms"), true},
             {QStringLiteral("storm_estimates"), true},
+            {QStringLiteral("storm_chunks"), true},
             {QStringLiteral("catchment_outlines"), true},
             {QStringLiteral("storm_flow"), true},
             {QStringLiteral("waterways"), true},
@@ -270,10 +271,15 @@ Api::Api(AnalysisService &service, const ServiceConfig &config, const QJsonObjec
     });
 
     route("/v1/storms/<arg>/calculation", Method::Post,
-          [this, storm_response](const QString &id)
+          [this, storm_response](const QString &id, const ApiRequest &request)
     {
+        QJsonObject body;
+        const QJsonValue chunks = request.body().isEmpty() || readObject(request, &body)
+            ? body.value(QStringLiteral("allow_chunks")) : QJsonValue(QJsonValue::Null);
+        if (!chunks.isUndefined() && !chunks.isBool())
+            return errorResponse(QStringLiteral("Invalid storm calculation JSON"), Status::BadRequest);
         QString error;
-        const QJsonObject storm = this->service.calculateStorm(id, &error);
+        const QJsonObject storm = this->service.calculateStorm(id, &error, chunks.toBool());
         return storm_response(storm, error, storm.value(QStringLiteral("state")) ==
             QStringLiteral("calculating") ? Status::Accepted : Status::Ok);
     });

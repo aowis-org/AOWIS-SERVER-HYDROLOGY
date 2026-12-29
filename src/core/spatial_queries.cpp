@@ -138,7 +138,7 @@ MapCoordinate gridVertexWgs84(const RasterGeometry &geometry, const GridVertex &
 }
 
 WatershedBoundary polygonizeCatchment(const ElevationGrid &grid,
-    const std::vector<std::uint8_t> &mask, std::uint64_t maximum_boundary_edges)
+    const CellVector<std::uint8_t> &mask, std::uint64_t maximum_boundary_edges)
 {
     validateRasterGeometry(grid.geometry, grid.columns, grid.rows);
     const std::uint64_t count = std::uint64_t(grid.columns) * grid.rows;
@@ -257,7 +257,7 @@ constexpr std::uint8_t TopEdgeFollowed = 2;
 
 // Follows the ring that contains the top edge of a cell, clockwise around
 // catchment cells. Returns its corners without repeating the first one.
-std::vector<GridVertex> followRing(std::vector<std::uint8_t> *mask, std::uint32_t columns,
+std::vector<GridVertex> followRing(CellVector<std::uint8_t> *mask, std::uint32_t columns,
                                    std::uint32_t rows, const GridVertex &start,
                                    const std::function<void()> &checkCancellation)
 {
@@ -377,7 +377,7 @@ long double openRingArea(const std::vector<GridVertex> &ring)
 }
 }
 
-CatchmentOutline outlineCatchment(const ElevationGrid &grid, std::vector<std::uint8_t> mask,
+CatchmentOutline outlineCatchment(const ElevationGrid &grid, CellVector<std::uint8_t> mask,
                                   std::size_t maximum_vertices,
                                   const std::atomic<bool> *cancel_requested)
 {

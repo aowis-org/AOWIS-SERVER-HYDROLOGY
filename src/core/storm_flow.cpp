@@ -33,8 +33,9 @@ public:
     FlowGraph(const StormFlowInput &input, std::uint32_t bands,
               const std::atomic<bool> *cancel_requested)
         : input(input), distances(input.rows),
-          directions(std::size_t(std::uint64_t(input.columns) * input.rows), NoDownstream)
+          directions(input.storage)
     {
+        this->directions.resize(std::size_t(std::uint64_t(input.columns) * input.rows));
         for (std::uint32_t row = 0; row < input.rows; ++row)
         {
             const int step = row + 1 < input.rows ? 1 : -1;
@@ -102,7 +103,7 @@ private:
 
     const StormFlowInput &input;
     std::vector<RowDistances> distances;
-    std::vector<std::uint8_t> directions;
+    CellVector<std::uint8_t> directions;
 };
 
 // The slope along every stream, measured over a whole reach around each cell.
@@ -111,7 +112,7 @@ class StreamSlopes
 {
 public:
     StreamSlopes(const StormFlowInput &input, const FlowGraph &graph, double stream_area_m2,
-                 std::vector<float> &slopes)
+                 CellVector<float> &slopes)
         : input(input), graph(graph), stream_area_m2(stream_area_m2), slopes(slopes)
     {
     }
@@ -187,7 +188,7 @@ private:
     const StormFlowInput &input;
     const FlowGraph &graph;
     const double stream_area_m2;
-    std::vector<float> &slopes;
+    CellVector<float> &slopes;
     std::vector<Point> path;
     std::vector<std::uint64_t> cells;
 };
@@ -216,11 +217,20 @@ StormFlow calculateStormFlow(const StormFlowInput &input, const std::atomic<bool
     StormFlow flow;
     flow.stream_area_m2 = std::max(StreamAreaM2, StreamCells *
         rasterRowCellAreaM2(input.geometry, input.columns, input.rows / 2));
+    flow.volume_m3 = CellVector<double>(input.storage);
     flow.volume_m3.resize(std::size_t(cells));
     // First the slopes of the streams, then their speeds.
-    flow.speed_m_s.resize(std::size_t(cells), 0.0f);
-    std::vector<std::uint8_t> waiting(std::size_t(cells), 0); // cells that still drain into this one
-    Internal::inParallel(bands, [&](std::uint32_t band)
+    flow.speed_m_s = CellVector<float>(input.storage);
+    flow.speed_m_s.resize(std::size_t(cells));
+    CellVector<std::uint8_t> waiting(input.storage); // cells that still drain into this one
+    waiting.resize(std::size_t(cells));
+    // Streams leave the row they start in, so some rows below it stay in use.
+    // Fewer at a time are faster than reading those from the disk again and again.
+    constexpr double rows_in_use = 500.0;
+    constexpr double bytes_per_cell = 41.0; // of all arrays together
+    const std::uint32_t at_once = input.storage == nullptr ? bands : std::uint32_t(std::clamp(
+        double(input.storage->memoryBytes()) / (rows_in_use * bytes_per_cell * input.columns), 1.0, double(bands)));
+    Internal::inParallel(bands, at_once, [&](std::uint32_t band)
     {
         StreamSlopes slopes(input, graph, flow.stream_area_m2, flow.speed_m_s);
         const std::uint32_t last = Internal::bandStart(band + 1, bands, input.rows);
@@ -244,7 +254,8 @@ StormFlow calculateStormFlow(const StormFlowInput &input, const std::atomic<bool
     // Downstream, each cell after everything that drains into it. The latest
     // arrival tells over which time the water is spread: that of a large basin
     // does not arrive within the duration of the storm.
-    std::vector<float> latest_arrival(std::size_t(cells), 0.0f);
+    CellVector<float> latest_arrival(input.storage);
+    latest_arrival.resize(std::size_t(cells));
     std::uint64_t finished = 0;
     for (std::uint64_t source = 0; source < cells; ++source)
     {

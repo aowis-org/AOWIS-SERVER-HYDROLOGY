@@ -421,8 +421,10 @@ RainfallRunoff calculateRainfallRunoff(const ElevationGrid &grid,
     }
 
     RainfallRunoff result;
-    result.covered_fraction.resize(std::size_t(total), 0.0f);
-    result.runoff_volume_m3.resize(std::size_t(total), 0.0);
+    result.covered_fraction = CellVector<float>(grid.elevations_m.storage());
+    result.covered_fraction.resize(std::size_t(total));
+    result.runoff_volume_m3 = CellVector<double>(grid.elevations_m.storage());
+    result.runoff_volume_m3.resize(std::size_t(total));
     result.touches_domain_boundary = west < 0.0 || north < 0.0 ||
                                       east > grid.columns || south > grid.rows;
     if (east <= 0 || west >= grid.columns || south <= 0 || north >= grid.rows)

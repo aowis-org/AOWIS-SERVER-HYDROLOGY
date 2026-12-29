@@ -444,7 +444,8 @@ WaterwayIndexData buildWaterwayIndex(const RasterGeometry &geometry,
                                      const DownstreamReader &downstream,
                                      const UpstreamAreaReader &upstream_area,
                                      const std::function<void(double)> &progress,
-                                     const std::atomic<bool> *cancel_requested)
+                                     const std::atomic<bool> *cancel_requested,
+                                     const CellStoragePointer &storage)
 {
     if (!downstream || !upstream_area) throw std::invalid_argument("Invalid waterway index input");
     // Enough for every area on earth.
@@ -454,7 +455,7 @@ WaterwayIndexData buildWaterwayIndex(const RasterGeometry &geometry,
     WaterwayIndexData data;
     data.layout.minimum_area_m2 = minimum;
     data.layout.level_cells.assign(levels, 0);
-    data.blocks.resize(std::size_t(levels) * bands);
+    data.blocks.assign(std::size_t(levels) * bands, CellVector<StoredWaterwayCell>(storage));
     std::atomic<std::uint32_t> finished_rows = 0;
     Internal::inParallel(bands, [&](std::uint32_t band)
     {

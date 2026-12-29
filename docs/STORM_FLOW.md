@@ -63,7 +63,7 @@ GET    /rainfall-scenarios/{scenario_id}/flow/speed?x=0&y=0&width=256&height=256
 
 - Volume and speed are calculated once, on request, and kept with the scenario, so results
   calculated before this feature can be used too. It takes 8 bytes of disk space and, while
-  it runs, 19 bytes of memory per cell. A finished state also has `maximum_volume_m3`,
+  it runs, 19 bytes of memory per cell, or of disk space when the memory is short. A finished state also has `maximum_volume_m3`,
   `maximum_speed_m_s` and `stream_area_m2`.
 - The rasters are little-endian `float32` rows from north to south
   (`application/vnd.aowis.raster-f32le`), at most 512 × 512 values. With `stride` above 1

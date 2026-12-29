@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -513,9 +514,8 @@ SpillGeometry loadGeometry(const QString &folder, const QJsonObject &analysis,
         file.size() > std::numeric_limits<int>::max())
         throw std::runtime_error("Missing depression hierarchy");
     const QByteArray content = file.readAll();
-    const std::vector<std::uint8_t> bytes(
-        reinterpret_cast<const std::uint8_t *>(content.constData()),
-        reinterpret_cast<const std::uint8_t *>(content.constData()) + content.size());
+    const std::span<const std::uint8_t> bytes(
+        reinterpret_cast<const std::uint8_t *>(content.constData()), std::size_t(content.size()));
     const DepressionHierarchy hierarchy = decodeDepressionHierarchy(bytes, grid.columns, grid.rows);
     return extractSpillGeometry(grid, hierarchy, 2000000, 16000000, cancelled);
 }
@@ -531,9 +531,8 @@ DepressionHierarchy loadSavedHierarchy(const QString &folder, std::uint32_t colu
         throw std::runtime_error("Missing saved basin hierarchy");
     const QByteArray bytes = file.readAll();
     if (cancelled->load()) throw std::runtime_error("Coupled simulation canceled");
-    return decodeDepressionHierarchy(std::vector<std::uint8_t>(
-        reinterpret_cast<const std::uint8_t *>(bytes.constData()),
-        reinterpret_cast<const std::uint8_t *>(bytes.constData()) + bytes.size()),
+    return decodeDepressionHierarchy(
+        {reinterpret_cast<const std::uint8_t *>(bytes.constData()), std::size_t(bytes.size())},
         columns, rows);
 }
 
