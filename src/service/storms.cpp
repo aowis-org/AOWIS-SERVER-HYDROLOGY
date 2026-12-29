@@ -1,7 +1,8 @@
 // Saved storms: named rainfall settings with their latest calculated result.
 //
-// Each storm is one JSON file in <output_directory>/storms. Its result lives in
-// an ordinary terrain analysis with rainfall scenarios, marked as owned by
+// Each storm is one JSON file in the folder "storms" of its storage place,
+// usually the output directory. Its result lives in the same place, in an
+// ordinary terrain analysis with rainfall scenarios, marked as owned by
 // storms through the terrain request stored in its manifest ("storm_terrain").
 // Storms needing the same terrain share one analysis. What no storm refers to
 // any more is removed right away; interrupted leftovers go on the next start.
@@ -10,6 +11,8 @@
 #include "calculation_estimate.h"
 #include "scenario_pin.h"
 #include "service_limits.h"
+#include "storage_places.h"
+#include "storm_records.h"
 #include "stored_elevations.h"
 
 #include <QDateTime>
@@ -33,44 +36,6 @@
 
 namespace Aowis::Hydrology
 {
-// One calculation of a snapshot of the settings. It belongs to its storm until
-// it finishes, is canceled or is replaced; afterwards it only cleans up.
-struct AnalysisService::StormRun
-{
-    QString storm_id;
-    QJsonObject settings;
-    QString stage = QStringLiteral("queued");
-    QString job_id;
-    QString scenario_id;
-    std::atomic<bool> cancelled {false};
-    std::chrono::steady_clock::time_point started {};
-    std::chrono::steady_clock::time_point stage_started {};
-    // What was expected at the start, and how long the stages really took.
-    Internal::CalculationSize size;
-    Internal::StepSeconds expected {};
-    Internal::StepSeconds taken {};
-};
-
-struct AnalysisService::Storm
-{
-    QString id;
-    QString project_id;
-    QString name;
-    QString created_at;
-    QString updated_at;
-    // geometry, depth_mm, duration_seconds, effective_runoff_fraction,
-    // grid_mode and, for the requested grid, resolution_m. A native grid of
-    // joined samples also has grid_coarsening.
-    QJsonObject settings;
-    // Why the last calculation failed; cleared by the next one or by an edit.
-    QString error;
-    // Empty, or job_id, scenario_id, the settings used and outcome details.
-    QJsonObject result;
-    // Terrain finished for this storm. Kept after a failure for the next try.
-    QString terrain_job_id;
-    QSharedPointer<StormRun> run;
-};
-
 namespace
 {
 constexpr qsizetype MaximumStorms = 10000;
@@ -299,14 +264,15 @@ void requireKnownFields(const QJsonObject &request)
 
 // --- Files --------------------------------------------------------------------
 
-QString AnalysisService::stormPath(const QString &storm_id) const
+QString AnalysisService::stormPath(const Storm &storm) const
 {
-    return QDir(this->config.output_directory).filePath(
-        QStringLiteral("storms/%1.json").arg(storm_id));
+    return QDir(placeDirectory(storm.place_id)).filePath(
+        QStringLiteral("storms/%1.json").arg(storm.id));
 }
 
 bool AnalysisService::saveStormLocked(const Storm &storm) const
 {
+    if (!placePresent(storm.place_id)) return false;
     const QByteArray data = QJsonDocument(QJsonObject{
         {QStringLiteral("format_version"), 1},
         {QStringLiteral("id"), storm.id},
@@ -320,47 +286,96 @@ bool AnalysisService::saveStormLocked(const Storm &storm) const
         {QStringLiteral("terrain_job_id"), storm.terrain_job_id},
         {QStringLiteral("result"), storm.result}
     }).toJson(QJsonDocument::Compact);
-    QSaveFile file(stormPath(storm.id));
-    return QDir().mkpath(QFileInfo(file.fileName()).path()) &&
-        file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
+    const auto write = [&data](const QString &path)
+    {
+        QSaveFile file(path);
+        return QDir().mkpath(QFileInfo(path).path()) &&
+            file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
+    };
+    if (!write(stormPath(storm))) return false;
+    const QString remembered = rememberedStormPath(storm.place_id, storm.id);
+    if (!remembered.isEmpty() && !write(remembered))
+        qWarning("Storm %s will be missing in the list while its drive is not connected", qPrintable(storm.id));
+    return true;
 }
 
-void AnalysisService::restoreStorms()
+QSharedPointer<AnalysisService::Storm> AnalysisService::readStorm(const QString &path)
 {
-    this->storm_workers.setMaxThreadCount(1);
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly) || file.size() > MaximumStormFileBytes)
+        throw std::runtime_error("unreadable file");
+    const QJsonObject saved = QJsonDocument::fromJson(file.readAll()).object();
+    const QSharedPointer<Storm> storm = QSharedPointer<Storm>::create();
+    storm->id = saved.value(QStringLiteral("id")).toString();
+    if (saved.value(QStringLiteral("format_version")).toInt() != 1 ||
+        storm->id != QFileInfo(path).completeBaseName())
+        throw std::runtime_error("unknown format or identity");
+    storm->project_id = saved.value(QStringLiteral("project_id")).toString();
+    storm->name = saved.value(QStringLiteral("name")).toString();
+    storm->created_at = saved.value(QStringLiteral("created_at")).toString();
+    storm->updated_at = saved.value(QStringLiteral("updated_at")).toString();
+    storm->settings = changedSettings(saved.value(Settings).toObject(), {});
+    storm->terrain_job_id = saved.value(QStringLiteral("terrain_job_id")).toString();
+    storm->result = saved.value(QStringLiteral("result")).toObject();
+    storm->error = saved.value(QStringLiteral("calculating")).toBool()
+        ? QStringLiteral("Hydrology stopped before the calculation finished")
+        : saved.value(QStringLiteral("error")).toString();
+    return storm;
+}
+
+void AnalysisService::restoreStorms(const QSharedPointer<StoragePlace> &place)
+{
+    const bool available = placeAvailable(place->id);
+    // Of a place that is not there, only what is remembered of it.
+    const QDir folder(available ? QDir(place->directory).filePath(QStringLiteral("storms"))
+                                : QFileInfo(rememberedStormPath(place->id, QStringLiteral("-"))).path());
     QMutexLocker locker(&this->storms_mutex);
-    const QDir folder(QDir(this->config.output_directory).filePath(QStringLiteral("storms")));
+    this->storm_map.removeIf([&place](const std::pair<const QString &, QSharedPointer<Storm> &> &entry)
+    {
+        return entry.second->place_id == place->id;
+    });
     bool all_readable = true;
+    int skipped = 0;
     for (const QString &name : folder.entryList({QStringLiteral("*.json")}, QDir::Files))
     {
         try
         {
-            QFile file(folder.filePath(name));
-            if (!file.open(QIODevice::ReadOnly) || file.size() > MaximumStormFileBytes)
-                throw std::runtime_error("unreadable file");
-            const QJsonObject saved = QJsonDocument::fromJson(file.readAll()).object();
-            const QSharedPointer<Storm> storm = QSharedPointer<Storm>::create();
-            storm->id = saved.value(QStringLiteral("id")).toString();
-            if (saved.value(QStringLiteral("format_version")).toInt() != 1 ||
-                storm->id != QFileInfo(name).completeBaseName())
-                throw std::runtime_error("unknown format or identity");
-            storm->project_id = saved.value(QStringLiteral("project_id")).toString();
-            storm->name = saved.value(QStringLiteral("name")).toString();
-            storm->created_at = saved.value(QStringLiteral("created_at")).toString();
-            storm->updated_at = saved.value(QStringLiteral("updated_at")).toString();
-            storm->settings = changedSettings(saved.value(Settings).toObject(), {});
-            storm->terrain_job_id = saved.value(QStringLiteral("terrain_job_id")).toString();
-            storm->result = saved.value(QStringLiteral("result")).toObject();
-            storm->error = saved.value(QStringLiteral("calculating")).toBool()
-                ? QStringLiteral("Hydrology stopped before the calculation finished")
-                : saved.value(QStringLiteral("error")).toString();
+            const QSharedPointer<Storm> storm = readStorm(folder.filePath(name));
+            storm->place_id = place->id;
+            // The folder is a copy of another place, or was one.
+            const auto elsewhere = [this, &place](const QString &job_id)
+            {
+                return !job_id.isEmpty() && !job(job_id).isEmpty() && jobPlace(job_id) != place->id;
+            };
+            if (this->storm_map.contains(storm->id) || elsewhere(storm->terrain_job_id) ||
+                elsewhere(storm->result.value(JobId).toString()))
+            {
+                ++skipped;
+                throw std::runtime_error("it is in another storage place, too");
+            }
             this->storm_map.insert(storm->id, storm);
         }
         catch (const std::exception &problem)
         {
             all_readable = false;
-            qWarning("Skipping unreadable storm %s: %s", qPrintable(name), problem.what());
+            qWarning("Skipping storm %s: %s", qPrintable(name), problem.what());
         }
+    }
+    {
+        QMutexLocker places_locker(&this->places_mutex);
+        place->skipped_storms = skipped;
+    }
+    if (!available) return;
+    // Remember them as they are now.
+    if (!place->home)
+    {
+        const QDir remembered(QFileInfo(rememberedStormPath(place->id, QStringLiteral("-"))).path());
+        for (const QString &name : remembered.entryList({QStringLiteral("*.json")}, QDir::Files))
+            QFile::remove(remembered.filePath(name));
+        QDir().mkpath(remembered.path());
+        for (const QSharedPointer<Storm> &storm : std::as_const(this->storm_map))
+            if (storm->place_id == place->id)
+                QFile::copy(stormPath(*storm), remembered.filePath(storm->id + QStringLiteral(".json")));
     }
     if (!all_readable)
     {
@@ -371,8 +386,8 @@ void AnalysisService::restoreStorms()
     for (const QJsonValue &value : jobs())
     {
         const QJsonObject job = value.toObject();
-        if (!job.contains(QStringLiteral("storm_terrain"))) continue;
         const QString id = job.value(QStringLiteral("id")).toString();
+        if (!job.contains(QStringLiteral("storm_terrain")) || jobPlace(id) != place->id) continue;
         if (!terrainReferencedLocked(id))
         {
             discardStormTerrain(id);
@@ -383,6 +398,13 @@ void AnalysisService::restoreStorms()
                  QDir::Dirs | QDir::NoDotAndDotDot))
             if (!referenced.contains(scenario)) retireScenario(id, scenario);
     }
+}
+
+void AnalysisService::requireChangeableLocked(const Storm &storm, bool moving_allowed) const
+{
+    requirePlace(storm.place_id);
+    if (!moving_allowed && this->moving_storms.contains(storm.id))
+        throw std::runtime_error("Storm is being moved to another storage place");
 }
 
 // --- References -----------------------------------------------------------------
@@ -425,6 +447,7 @@ void AnalysisService::releaseScenarioLocked(const QString &id, const QString &sc
 bool AnalysisService::resultUsableLocked(const Storm &storm) const
 {
     const QString id = storm.result.value(JobId).toString();
+    if (this->config.storage_places && !placeAvailable(storm.place_id)) return false;
     const QDir folder(scenarioDirectory(id, storm.result.value(ScenarioId).toString()));
     return job(id).value(QStringLiteral("state")).toString() == QStringLiteral("completed") &&
         folder.exists(QStringLiteral("scenario.json")) &&
@@ -445,6 +468,11 @@ QJsonObject AnalysisService::stormJsonLocked(const Storm &storm, bool summary) c
         // The terrain stage takes longest; pass on what its job is doing.
         calculation = stormProgress(*storm.run, storm.run->stage == QStringLiteral("terrain")
             ? job(storm.run->job_id) : QJsonObject());
+    }
+    else if (!placeAvailable(storm.place_id))
+    {
+        state = QStringLiteral("unavailable");
+        problem.clear();
     }
     else if (!problem.isEmpty())
         state = QStringLiteral("failed");
@@ -470,6 +498,13 @@ QJsonObject AnalysisService::stormJsonLocked(const Storm &storm, bool summary) c
     json.insert(QStringLiteral("state"), state);
     json.insert(QStringLiteral("error"), problem);
     json.insert(QStringLiteral("calculation"), calculation);
+    if (this->config.storage_places)
+    {
+        json.insert(QStringLiteral("storage_place"), storm.place_id);
+        json.insert(QStringLiteral("storage_place_name"), placeName(storm.place_id));
+        if (this->moving_storms.contains(storm.id))
+            json.insert(QStringLiteral("moving"), true);
+    }
     if (usable)
     {
         QJsonObject result = storm.result;
@@ -585,9 +620,15 @@ QJsonObject AnalysisService::createStorm(const QJsonObject &request, QString *er
         storm->project_id = changedProject(QString(), request);
         storm->settings = changedSettings({{GridMode, QStringLiteral("native")}}, request);
         storm->created_at = storm->updated_at = currentTime();
+        refreshStoragePlaces();
         QMutexLocker locker(&this->storms_mutex);
         if (this->storm_map.size() >= MaximumStorms)
             throw std::invalid_argument("Too many storms");
+        {
+            QMutexLocker places_locker(&this->places_mutex);
+            storm->place_id = this->active_place;
+        }
+        requirePlace(storm->place_id);
         if (!saveStormLocked(*storm)) throw std::runtime_error("Cannot save storm");
         this->storm_map.insert(storm->id, storm);
         return stormJsonLocked(*storm);
@@ -606,6 +647,7 @@ QJsonObject AnalysisService::updateStorm(const QString &storm_id, const QJsonObj
         QMutexLocker locker(&this->storms_mutex);
         const QSharedPointer<Storm> storm = this->storm_map.value(storm_id);
         if (!storm) throw std::invalid_argument("Unknown storm");
+        requireChangeableLocked(*storm, true);
         Storm changed = *storm;
         changed.name = changedName(storm->name, changes);
         changed.project_id = changedProject(storm->project_id, changes);
@@ -632,6 +674,8 @@ QJsonObject AnalysisService::duplicateStorm(const QString &storm_id, const QJson
         if (!source) throw std::invalid_argument("Unknown storm");
         if (this->storm_map.size() >= MaximumStorms)
             throw std::invalid_argument("Too many storms");
+        // In the same place: it shares the terrain.
+        requireChangeableLocked(*source);
         const QSharedPointer<Storm> copy = QSharedPointer<Storm>::create(*source);
         copy->id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         copy->name = changedName(source->name, changes);
@@ -658,11 +702,20 @@ bool AnalysisService::deleteStorm(const QString &storm_id, QString *error)
         if (error != nullptr) *error = QStringLiteral("Unknown storm");
         return false;
     }
-    if (!QFile::remove(stormPath(storm_id)) && QFile::exists(stormPath(storm_id)))
+    try { requireChangeableLocked(*storm); }
+    catch (const std::exception &problem)
+    {
+        setError(error, problem);
+        return false;
+    }
+    const QString path = stormPath(*storm);
+    if (!QFile::remove(path) && QFile::exists(path))
     {
         if (error != nullptr) *error = QStringLiteral("Cannot delete storm");
         return false;
     }
+    const QString remembered = rememberedStormPath(storm->place_id, storm_id);
+    if (!remembered.isEmpty()) QFile::remove(remembered);
     // A running calculation cleans up after itself; see finishStorm().
     if (storm->run) storm->run->cancelled.store(true);
     this->storm_map.remove(storm_id);
@@ -675,25 +728,29 @@ bool AnalysisService::deleteStorm(const QString &storm_id, QString *error)
 
 // --- Calculation ------------------------------------------------------------------
 
-QString AnalysisService::reusableTerrainLocked(const QJsonObject &settings) const
+QString AnalysisService::reusableTerrainLocked(const QJsonObject &settings, const QString &place_id,
+                                               bool moving_allowed) const
 {
     const AnalysisRequest request = terrainRequest(settings, this->config.dataset);
     // A larger terrain serves as well. Its edges are farther away from the
     // storm, so the water is followed at least as far as in one of its own.
     for (const QString &id : stormTerrains(terrainIdentity(request)) +
                              enclosingStormTerrains(request, expectedSize(request).cells()))
-        if (referencedScenariosLocked(id).size() < MaximumScenariosPerTerrain) return id;
+        if (jobPlace(id) == place_id && (moving_allowed || !this->moving_jobs.contains(id)) &&
+            referencedScenariosLocked(id).size() < MaximumScenariosPerTerrain) return id;
     return {};
 }
 
 QJsonObject AnalysisService::stormEstimateJson(const QJsonObject &settings,
-                                               const QString &reusable_terrain) const
+                                               const QString &reusable_terrain,
+                                               const QString &place_id) const
 {
     const AnalysisRequest request = terrainRequest(settings, this->config.dataset);
     const double memory = freeMemoryBytes();
     // The cache makes room when necessary.
-    const double disk_free = Internal::availableDiskBytes(this->config.output_directory);
-    const double disk = disk_free > 0.0 ? disk_free + double(this->elevation_cache->bytes()) : 0.0;
+    const double disk_free = Internal::availableDiskBytes(placeDirectory(place_id));
+    const std::shared_ptr<Internal::ElevationCache> cache = placeCache(place_id);
+    const double disk = disk_free > 0.0 ? disk_free + (cache ? double(cache->bytes()) : 0.0) : 0.0;
     const double maximum_cells = double(this->config.maximum_cells != 0
         ? this->config.maximum_cells : MaximumGridCells);
     // Why a grid cannot be calculated; empty if it can.
@@ -765,16 +822,19 @@ QJsonObject AnalysisService::stormEstimate(const QString &storm_id, QString *err
         if (!storm) throw std::invalid_argument("Unknown storm");
         if (!storm->settings.contains(Geometry))
             throw std::invalid_argument("Invalid storm: draw a rainfall area first");
-        return stormEstimateJson(storm->settings, reusableTerrainLocked(storm->settings));
+        requireChangeableLocked(*storm, true);
+        return stormEstimateJson(storm->settings,
+            reusableTerrainLocked(storm->settings, storm->place_id, true), storm->place_id);
     }
     catch (const std::exception &problem) { setError(error, problem); }
     return {};
 }
 
 void AnalysisService::requireCapacity(const QJsonObject &settings,
-                                      const QString &reusable_terrain) const
+                                      const QString &reusable_terrain,
+                                      const QString &place_id) const
 {
-    const QJsonObject estimate = stormEstimateJson(settings, reusable_terrain);
+    const QJsonObject estimate = stormEstimateJson(settings, reusable_terrain, place_id);
     const QString obstacle = estimate.value(QStringLiteral("obstacle")).toString();
     if (obstacle.isEmpty()) return;
     const auto number = [&estimate](const char *field)
@@ -795,14 +855,14 @@ void AnalysisService::requireCapacity(const QJsonObject &settings,
         .toStdString());
 }
 
-void AnalysisService::makeRoomForTerrain(const QJsonObject &settings) const
+void AnalysisService::makeRoomForTerrain(const QJsonObject &settings, const QString &place_id) const
 {
-    const double disk = Internal::availableDiskBytes(this->config.output_directory);
+    const double disk = Internal::availableDiskBytes(placeDirectory(place_id));
     const double required = Internal::requiredDiskBytes(
         expectedSize(terrainRequest(settings, this->config.dataset)).cells());
-    if (disk <= 0.0 || required <= disk) return;
-    const double cached = double(this->elevation_cache->bytes());
-    this->elevation_cache->shrinkTo(std::uint64_t(std::max(0.0, cached - (required - disk))));
+    const std::shared_ptr<Internal::ElevationCache> cache = placeCache(place_id);
+    if (disk <= 0.0 || required <= disk || !cache) return;
+    cache->shrinkTo(std::uint64_t(std::max(0.0, double(cache->bytes()) - (required - disk))));
 }
 
 QJsonObject AnalysisService::calculateStorm(const QString &storm_id, QString *error)
@@ -815,18 +875,21 @@ QJsonObject AnalysisService::calculateStorm(const QString &storm_id, QString *er
         if (!storm) throw std::invalid_argument("Unknown storm");
         if (!storm->settings.contains(Geometry))
             throw std::invalid_argument("Invalid storm: draw a rainfall area first");
+        requireChangeableLocked(*storm);
         const bool calculating = storm->run && storm->run->settings == storm->settings;
         const bool ready = !storm->run && storm->error.isEmpty() &&
             storm->result.value(Settings).toObject() == storm->settings &&
             resultUsableLocked(*storm);
         if (calculating || ready) return stormJsonLocked(*storm);
         // Say so now rather than after the terrain has been fetched.
-        requireCapacity(storm->settings, reusableTerrainLocked(storm->settings));
+        requireCapacity(storm->settings, reusableTerrainLocked(storm->settings, storm->place_id),
+                        storm->place_id);
 
         Storm changed = *storm;
         changed.error.clear();
         changed.run = QSharedPointer<StormRun>::create();
         changed.run->storm_id = storm_id;
+        changed.run->place_id = storm->place_id;
         changed.run->settings = storm->settings;
         if (!saveStormLocked(changed)) throw std::runtime_error("Cannot save storm");
         // A calculation of settings edited since is replaced.
@@ -898,7 +961,8 @@ bool AnalysisService::prepareStormTerrain(const QSharedPointer<StormRun> &run)
             // Holding the lock keeps a terrain from being removed between
             // finding or submitting it and marking it as used by this run.
             QMutexLocker locker(&this->storms_mutex);
-            run->job_id = reusableTerrainLocked(run->settings);
+            requirePlace(run->place_id);
+            run->job_id = reusableTerrainLocked(run->settings, run->place_id);
             run->size = expectedSize(request);
             if (run->job_id.isEmpty()) run->size.fetched_share = missingShare(request);
             run->expected = overlapped(this->calculation_speed->estimate(run->size),
@@ -907,7 +971,7 @@ bool AnalysisService::prepareStormTerrain(const QSharedPointer<StormRun> &run)
                 std::fill_n(run->expected.begin(), std::size_t(Internal::Step::Rainfall), 0.0);
             else
             {
-                run->job_id = submitJob(request, identity, &problem);
+                run->job_id = submitJob(request, identity, run->place_id, &problem);
                 submitted = true;
             }
         }
@@ -984,9 +1048,10 @@ void AnalysisService::runStorm(const QSharedPointer<StormRun> &run)
         {
             // Memory or disk space can have become scarce while it was waiting.
             QMutexLocker locker(&this->storms_mutex);
-            const QString terrain = reusableTerrainLocked(run->settings);
-            requireCapacity(run->settings, terrain);
-            if (terrain.isEmpty()) makeRoomForTerrain(run->settings);
+            requirePlace(run->place_id);
+            const QString terrain = reusableTerrainLocked(run->settings, run->place_id);
+            requireCapacity(run->settings, terrain, run->place_id);
+            if (terrain.isEmpty()) makeRoomForTerrain(run->settings, run->place_id);
         }
         const bool new_terrain = prepareStormTerrain(run);
         setStormStage(run, QStringLiteral("rainfall"));

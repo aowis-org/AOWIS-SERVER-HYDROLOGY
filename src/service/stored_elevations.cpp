@@ -226,7 +226,9 @@ ElevationCache::ElevationCache(const QString &folder, std::uint64_t maximum_byte
 
 void ElevationCache::adopt(const StoredElevations &elevations)
 {
-    if (elevations.bytes() > this->maximum_bytes || elevations.sha256.isEmpty()) return;
+    // Without the file its drive is gone; do not create folders in its place.
+    if (elevations.bytes() > this->maximum_bytes || elevations.sha256.isEmpty() ||
+        !QFile::exists(elevations.path)) return;
     QMutexLocker locker(&this->mutex);
     for (const std::shared_ptr<Entry> &entry : this->entries)
         if (covers(entry->elevations, elevations)) return;

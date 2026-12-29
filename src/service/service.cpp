@@ -10,6 +10,7 @@
 #include "calculation_estimate.h"
 #include "scenario_pin.h"
 #include "service_limits.h"
+#include "storage_places.h"
 #include "stored_elevations.h"
 
 #include <QCoreApplication>
@@ -53,7 +54,8 @@
 
 namespace Aowis::Hydrology
 {
-struct AnalysisService::Job
+// What an analysis is, apart from work on it that is going on.
+struct JobRecord
 {
     QString id;
     QString state = QStringLiteral("queued");
@@ -86,10 +88,14 @@ struct AnalysisService::Job
     QString artifact_verification = QStringLiteral("verified");
     std::chrono::steady_clock::time_point queued_at{};
     std::chrono::steady_clock::time_point state_since = std::chrono::steady_clock::now();
-    std::atomic<double> fetched_fraction {0.0};
-    std::atomic<bool> cancelled {false};
     // Terrain request of the saved storms owning this analysis, else empty.
     QJsonObject storm_terrain;
+};
+
+struct AnalysisService::Job : JobRecord
+{
+    std::atomic<double> fetched_fraction {0.0};
+    std::atomic<bool> cancelled {false};
     // Set when a discarded analysis is waiting for its last user.
     QString discarded_directory;
     // Where its elevations go then; empty to delete them as well.
@@ -1108,6 +1114,8 @@ QJsonObject channelNetworkJson(const ChannelNetwork &network,
 AnalysisService::AnalysisService(const ServiceConfig &config)
     : config(config), calculation_speed(std::make_unique<Internal::CalculationSpeed>())
 {
+    this->move_workers.setMaxThreadCount(1);
+    this->storm_workers.setMaxThreadCount(1);
     this->workers.setMaxThreadCount(1);
     this->rainfall_workers.setMaxThreadCount(2);
     this->catchment_workers.setMaxThreadCount(1);
@@ -1123,6 +1131,11 @@ AnalysisService::~AnalysisService()
     // the shared Map source) can be destroyed. QThreadPool alone would be
     // destroyed after the job map due to member destruction order.
     this->stopping.store(true);
+    {
+        QMutexLocker locker(&this->move_mutex);
+        if (this->storage_move) this->storage_move->cancelled.store(true);
+    }
+    this->move_workers.waitForDone();
     this->verification_workers.waitForDone();
     {
         QMutexLocker locker(&this->jobs_mutex);
@@ -1237,6 +1250,7 @@ bool AnalysisService::initialize(QString *error)
             *error = QStringLiteral("Cannot create hydrology output directory");
         return false;
     }
+    if (!loadPlaces(error)) return false;
     removeStaleCatchmentSpools(this->config.output_directory);
     // Keep transient catchment masks separate from persisted scientific
     // results. QTemporaryDir removes them only after the workers have joined.
@@ -1256,13 +1270,9 @@ bool AnalysisService::initialize(QString *error)
     this->initialized = true;
     this->calculation_speed->load(QDir(this->config.output_directory).filePath(
         QStringLiteral("calculation-speed.json")));
-    this->elevation_cache = std::make_shared<Internal::ElevationCache>(
-        QDir(this->config.output_directory).filePath(QStringLiteral("elevation-cache")),
-        this->config.elevation_cache_bytes);
     this->heavy_query_slots.release(this->config.max_concurrent_heavy_queries);
-    restoreJobs();
-    restoreStorms();
-    this->verification_workers.start([this]() { verifyRestoredArtifacts(); });
+    QMutexLocker changes(&this->place_changes_mutex);
+    for (const QSharedPointer<StoragePlace> &place : allPlaces()) openPlace(place);
     return true;
 }
 
@@ -1288,7 +1298,41 @@ std::uint64_t AnalysisService::maximumTerrainCells() const
 
 QString AnalysisService::jobDirectory(const QString &id) const
 {
+    {
+        QMutexLocker locker(&this->places_mutex);
+        const QHash<QString, JobPlace>::const_iterator found = this->job_places.constFind(id);
+        if (found != this->job_places.cend()) return QDir(found->directory).filePath(id);
+    }
     return QDir(this->config.output_directory).filePath(id);
+}
+
+std::function<bool()> AnalysisService::replaceJob(const QString &id)
+{
+    QMutexLocker locker(&this->jobs_mutex);
+    const QSharedPointer<Job> old = this->job_map.value(id);
+    if (!old) return []() { return true; };
+    const QSharedPointer<Job> replacement = QSharedPointer<Job>::create();
+    static_cast<JobRecord &>(*replacement) = *old;
+    this->job_map.insert(id, replacement);
+    return [weak = old.toWeakRef()]() { return weak.isNull(); };
+}
+
+void AnalysisService::forgetCompletedJobs(const QString &place_id)
+{
+    QStringList ids;
+    {
+        QMutexLocker locker(&this->jobs_mutex);
+        for (const QSharedPointer<Job> &job : std::as_const(this->job_map))
+            if (jobPlace(job->id) == place_id &&
+                (job->state == QStringLiteral("completed") || job->state == QStringLiteral("failed") ||
+                 job->state == QStringLiteral("canceled")))
+                ids.append(job->id);
+        for (const QString &id : std::as_const(ids)) this->job_map.remove(id);
+    }
+    QMutexLocker locker(&this->waterway_index_tasks_mutex);
+    for (const QString &id : std::as_const(ids))
+        if (const QSharedPointer<WaterwayIndexTask> task = this->waterway_index_tasks.take(id))
+            task->cancelled.store(true);
 }
 
 QSharedPointer<AnalysisService::Job> AnalysisService::findJob(const QString &id) const
@@ -1421,8 +1465,10 @@ void AnalysisService::verifyRestoredArtifacts()
                 pending.append(candidate);
         }
     }
-    for (const QSharedPointer<Job> &next : std::as_const(pending))
+    while (!pending.isEmpty())
     {
+        // Not kept any longer: a move waits for the last user of an analysis.
+        const QSharedPointer<Job> next = pending.takeFirst();
         if (this->stopping.load()) return;
         QString reason;
         const bool valid = verifyPrimaryArtifacts(jobDirectory(next->id), next->grid.columns,
@@ -1437,6 +1483,8 @@ void AnalysisService::verifyRestoredArtifacts()
                                 index->sha256, &this->stopping);
         }
         if (this->stopping.load()) return;
+        // Its drive was disconnected; that says nothing about the files.
+        if (!valid && (findJob(next->id) != next || !QFileInfo::exists(jobDirectory(next->id)))) continue;
         {
             QMutexLocker locker(&this->jobs_mutex);
             if (valid)
@@ -1535,12 +1583,13 @@ bool AnalysisService::writeManifest(const QSharedPointer<Job> &job,
     return file.write(data) == data.size() && file.commit();
 }
 
-void AnalysisService::restoreJobs()
+void AnalysisService::restoreJobs(const QString &directory, const QString &place_id)
 {
-    const QDir output(this->config.output_directory);
+    const QDir output(directory);
     for (const QString &id : output.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
     {
-        if (!safeJobId(id))
+        // One that is known already is in another place, too.
+        if (!safeJobId(id) || findJob(id))
             continue;
         QFile file(output.filePath(id + QStringLiteral("/job.json")));
         if (!file.open(QIODevice::ReadOnly))
@@ -1553,6 +1602,7 @@ void AnalysisService::restoreJobs()
         // resurrect a renamed/mismatched manifest under another job UUID.
         if (saved.value(QStringLiteral("id")).toString() != id)
             continue;
+        setJobPlace(id, place_id);
         QSharedPointer<Job> job = QSharedPointer<Job>::create();
         job->id = id;
         job->dataset = saved.value(QStringLiteral("dataset")).toString();
@@ -1928,7 +1978,8 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
             job->state = QStringLiteral("completed");
         }
         if (job->native_aligned)
-            this->elevation_cache->removeCoveredBy(job->elevations(folder.path()));
+            for (const std::shared_ptr<Internal::ElevationCache> &cache : elevationCaches())
+                cache->removeCoveredBy(job->elevations(folder.path()));
     }
     catch (const std::exception &error)
     {
@@ -1945,11 +1996,12 @@ void AnalysisService::runJob(const QSharedPointer<Job> &job)
 
 QString AnalysisService::submit(const AnalysisRequest &request, QString *error)
 {
-    return submitJob(request, {}, error);
+    return submitJob(request, {}, allPlaces().value(0)->id, error);
 }
 
 QString AnalysisService::submitJob(const AnalysisRequest &request,
-                                   const QJsonObject &storm_terrain, QString *error)
+                                   const QJsonObject &storm_terrain, const QString &place_id,
+                                   QString *error)
 {
     if (error != nullptr) error->clear();
     const QString dataset = request.dataset.isEmpty() ? this->config.dataset : request.dataset;
@@ -2041,6 +2093,7 @@ QString AnalysisService::submitJob(const AnalysisRequest &request,
     const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const QSharedPointer<Job> job = QSharedPointer<Job>::create();
     job->id = id;
+    setJobPlace(id, place_id);
     job->dataset = dataset;
     job->native_aligned = request.native_aligned;
     job->native_coarsening = request.native_coarsening;
@@ -2278,7 +2331,8 @@ void AnalysisService::discardStormTerrain(const QString &id)
                     return other->state == QStringLiteral("completed") && other->native_aligned &&
                         Internal::covers(other->elevations(jobDirectory(other->id)), elevations);
                 });
-            if (!kept_elsewhere) job->elevation_heir = this->elevation_cache;
+            // On the same drive, so that it stays a matter of renaming a file.
+            if (!kept_elsewhere) job->elevation_heir = placeCache(jobPlace(id));
         }
     }
     {
@@ -2765,6 +2819,7 @@ QJsonObject AnalysisService::waterwayIndexStatus(const QString &id, QString *err
 
 QJsonObject AnalysisService::startWaterwayIndex(const QString &id, QString *error)
 {
+    const JobWriter writer(*this, id);
     const QJsonObject current = waterwayIndexStatus(id, error);
     if (current.isEmpty() || current.value(QStringLiteral("state")) == QStringLiteral("completed"))
         return current;
@@ -3669,10 +3724,28 @@ void rememberDigest(const QString &path, const QString &sha256)
     if (!sha256.isEmpty()) rememberDigest(path, sourceStamp(path), sha256);
 }
 
+// Empty if the file cannot be read or was written to in the meantime. Moving a
+// storm gives its files a second name and takes the first one away. That changes
+// the change time and nothing else, so then it is read again.
+QString steadyDigest(const QString &path, SourceStamp &stamp, const std::atomic<bool> *stop)
+{
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        const QString digest = fileSha256(path, stop);
+        if (digest.isEmpty()) return {};
+        const SourceStamp after = sourceStamp(path);
+        if (after == stamp) return digest;
+        stamp.change_seconds = after.change_seconds;
+        stamp.change_nanoseconds = after.change_nanoseconds;
+        if (after != stamp) return {};
+    }
+    return {};
+}
+
 QString sourceDigest(const QString &path, const QString &expected = QString(),
                      qint64 expected_bytes = -1)
 {
-    const SourceStamp stamp = sourceStamp(path);
+    SourceStamp stamp = sourceStamp(path);
     if (expected_bytes >= 0 && stamp.bytes != expected_bytes)
         throw std::runtime_error("Immutable redistribution source length mismatch");
     QString digest;
@@ -3684,11 +3757,9 @@ QString sourceDigest(const QString &path, const QString &expected = QString(),
     }
     if (digest.isEmpty())
     {
-        digest = fileSha256(path, nullptr);
+        digest = steadyDigest(path, stamp, nullptr);
         if (digest.isEmpty())
-            throw std::runtime_error("Cannot hash immutable redistribution source file");
-        if (sourceStamp(path) != stamp)
-            throw std::runtime_error("Immutable redistribution source changed while hashing");
+            throw std::runtime_error("Immutable redistribution source unreadable or changed while hashing");
         rememberDigest(path, stamp, digest);
     }
     if (!expected.isEmpty() && digest != expected)
@@ -3696,16 +3767,39 @@ QString sourceDigest(const QString &path, const QString &expected = QString(),
     return digest;
 }
 
+} // namespace
+
+QString Internal::knownDigest(const QString &path)
+{
+    try
+    {
+        const SourceStamp stamp = sourceStamp(path);
+        QMutexLocker lock(&known_digests_mutex);
+        const auto entry = known_digests.constFind(QFileInfo(path).absoluteFilePath());
+        if (entry != known_digests.cend() && entry->stamp == stamp) return entry->sha256;
+    }
+    catch (const std::exception &) {} // there is no such file
+    return {};
+}
+
+void Internal::rememberFileDigest(const QString &path, const QString &sha256)
+{
+    try { rememberDigest(path, sha256); }
+    catch (const std::exception &) {} // reported when it is read
+}
+
+namespace
+{
 bool hasDigest(const QString &path, const QString &sha256, const std::atomic<bool> *stop)
 {
-    const SourceStamp stamp = sourceStamp(path);
+    SourceStamp stamp = sourceStamp(path);
     {
         QMutexLocker lock(&known_digests_mutex);
         const auto entry = known_digests.constFind(QFileInfo(path).absoluteFilePath());
         if (entry != known_digests.cend() && entry->stamp == stamp) return entry->sha256 == sha256;
     }
-    const QString digest = fileSha256(path, stop);
-    if (digest.isEmpty() || sourceStamp(path) != stamp) return false;
+    const QString digest = steadyDigest(path, stamp, stop);
+    if (digest.isEmpty()) return false;
     rememberDigest(path, stamp, digest);
     return digest == sha256;
 }
@@ -3965,6 +4059,8 @@ QJsonObject AnalysisService::rainfallRedistributionImpl(
     }
     try
     {
+        std::optional<JobWriter> writer;
+        if (allow_calculation) writer.emplace(*this, id);
         const ScenarioPin pin(*this, id, scenario_uuid);
         const QString folder = jobDirectory(id);
         const QString scenario_root = QDir(folder).filePath(QStringLiteral("rainfall-scenarios"));
@@ -4056,9 +4152,39 @@ QJsonObject AnalysisService::rainfallRedistributionImpl(
     }
 }
 
+bool AnalysisService::writingDerivedFiles(const QStringList &jobs) const
+{
+    const auto active = [](const auto &task)
+    {
+        return task->state == QStringLiteral("queued") || task->state == QStringLiteral("running") ||
+            task->state == QStringLiteral("cancel_requested");
+    };
+    const auto writing = [&jobs, &active](const auto &tasks)
+    {
+        return std::any_of(tasks.cbegin(), tasks.cend(), [&jobs, &active](const auto &task)
+        {
+            return jobs.contains(task->analysis_id) && active(task);
+        });
+    };
+    {
+        QMutexLocker locker(&this->redistribution_tasks_mutex);
+        if (writing(this->redistribution_tasks) || writing(this->inundation_tasks) || writing(this->flow_tasks))
+            return true;
+    }
+    QMutexLocker locker(&this->waterway_index_tasks_mutex);
+    return std::any_of(jobs.cbegin(), jobs.cend(), [this, &active](const QString &id)
+    {
+        const QSharedPointer<WaterwayIndexTask> task = this->waterway_index_tasks.value(id);
+        return task && active(task);
+    });
+}
+
 std::vector<Internal::StoredElevations> AnalysisService::storedElevations() const
 {
-    std::vector<Internal::StoredElevations> stored = this->elevation_cache->all();
+    std::vector<Internal::StoredElevations> stored;
+    for (const std::shared_ptr<Internal::ElevationCache> &cache : elevationCaches())
+        for (Internal::StoredElevations &elevations : cache->all())
+            stored.push_back(std::move(elevations));
     QMutexLocker locker(&this->jobs_mutex);
     for (const QSharedPointer<Job> &job : std::as_const(this->job_map))
     {
@@ -4082,7 +4208,9 @@ std::uint64_t AnalysisService::reuseElevations(const QSharedPointer<Job> &job,
             bool intact = false;
             try { intact = hasDigest(stored.path, stored.sha256, &job->cancelled); }
             catch (const std::exception &) {} // the file is gone
-            if (intact) this->elevation_cache->markUsed(stored.path);
+            if (intact)
+                for (const std::shared_ptr<Internal::ElevationCache> &cache : elevationCaches())
+                    cache->markUsed(stored.path);
             return intact;
         }, job->cancelled);
 }
@@ -4208,6 +4336,7 @@ QJsonObject AnalysisService::rainfallRedistributionStatus(
 QJsonObject AnalysisService::startRainfallRedistribution(
     const QString &id, const QString &scenario_uuid, QString *error)
 {
+    const JobWriter writer(*this, id);
     const QJsonObject current = rainfallRedistributionStatus(id, scenario_uuid, error);
     if (current.isEmpty()) return {};
     if (current.value(QStringLiteral("cache_ready")).toBool()) return current;
@@ -4596,6 +4725,7 @@ QJsonObject AnalysisService::staticInundationStatus(
 QJsonObject AnalysisService::startStaticInundation(
     const QString &id, const QString &scenario_uuid, QString *error)
 {
+    const JobWriter writer(*this, id);
     const QJsonObject current = staticInundationStatus(id, scenario_uuid, error);
     if (current.isEmpty()) return {};
     if (current.value(QStringLiteral("cache_ready")).toBool()) return current;
@@ -4957,6 +5087,7 @@ QJsonObject AnalysisService::stormFlowStatus(const QString &id, const QString &s
 QJsonObject AnalysisService::startStormFlow(const QString &id, const QString &scenario_uuid,
                                             QString *error)
 {
+    const JobWriter writer(*this, id);
     const QJsonObject current = stormFlowStatus(id, scenario_uuid, error);
     if (current.isEmpty() || current.value(QStringLiteral("state")) == QStringLiteral("completed"))
         return current;

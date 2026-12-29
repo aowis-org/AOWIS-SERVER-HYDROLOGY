@@ -167,6 +167,9 @@ if(AOWIS_HYDROLOGY_BUILD_SERVICE)
         src/service/catchment_tasks.cpp
         src/service/coupled_simulation.cpp
         src/service/storms.cpp
+        src/service/storm_records.h
+        src/service/storage_places.h
+        src/service/storage_places.cpp
         src/service/calculation_estimate.h
         src/service/calculation_estimate.cpp
         src/service/stored_elevations.h
@@ -402,6 +405,11 @@ if(BUILD_TESTING)
         target_link_libraries(aowis-hydrology-storms-test PRIVATE AOWIS::HydrologyService)
         add_test(NAME aowis-hydrology-storms COMMAND aowis-hydrology-storms-test)
         set_tests_properties(aowis-hydrology-storms PROPERTIES LABELS "hydrology;aowis")
+
+        add_executable(aowis-hydrology-storage-places-test tests/test_storage_places.cpp)
+        target_link_libraries(aowis-hydrology-storage-places-test PRIVATE AOWIS::HydrologyService)
+        add_test(NAME aowis-hydrology-storage-places COMMAND aowis-hydrology-storage-places-test)
+        set_tests_properties(aowis-hydrology-storage-places PROPERTIES LABELS "hydrology;aowis" TIMEOUT 180)
 
         add_executable(aowis-hydrology-http-status-test tests/test_http_status.cpp)
         target_link_libraries(aowis-hydrology-http-status-test PRIVATE AOWIS::HydrologyService)

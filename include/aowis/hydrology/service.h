@@ -21,6 +21,7 @@
 #include <QString>
 #include <QThreadPool>
 #include <QTemporaryDir>
+#include <QWaitCondition>
 
 #include <memory>
 
@@ -105,6 +106,10 @@ struct ServiceConfig
     // Disk space for elevations that no storm needs any more. They make it
     // faster to calculate the same place again. Zero keeps none.
     std::uint64_t elevation_cache_bytes = 10000000000ULL;
+    // Lets clients keep saved storms in further folders, chosen by them; see
+    // docs/STORAGE_PLACES.md. Not for servers: their clients must not choose
+    // folders on the server.
+    bool storage_places = false;
     TerrainReader terrain_reader; // optional; defaults to Map HTTP/in-process adapter
 };
 
@@ -304,6 +309,23 @@ public:
     QJsonObject stormEstimate(const QString &storm_id, QString *error) const;
     bool cancelStormCalculation(const QString &storm_id, QString *error);
 
+    // Storage places: the folders in which storms are saved. New storms go to
+    // the active one. Needs ServiceConfig::storage_places. docs/STORAGE_PLACES.md
+    // has the JSON.
+    QJsonObject storagePlaces();
+    // Notices drives that were connected or disconnected since the last call,
+    // so call it before storms(). Cheap as long as nothing has changed.
+    void refreshStoragePlaces();
+    QJsonObject addStoragePlace(const QJsonObject &request, QString *error);
+    // Renames a place or makes it the active one.
+    QJsonObject changeStoragePlace(const QString &place_id, const QJsonObject &changes, QString *error);
+    // Forgets the place and leaves its files alone.
+    bool removeStoragePlace(const QString &place_id, QString *error);
+    // Moves storms in the background, one move at a time.
+    QJsonObject moveStorms(const QJsonObject &request, QString *error);
+    QJsonObject storageMove() const;
+    bool cancelStorageMove(QString *error);
+
     static QByteArray layerMime(const QString &layer);
 
 private:
@@ -312,6 +334,11 @@ private:
     struct Storm;
     struct StormRun;
     struct ScenarioPin;
+    struct StoragePlace;
+    struct MoveRecord;
+    struct StormGroup;
+    struct StorageMove;
+    struct JobWriter;
     struct CatchmentTask
     {
         QString id;
@@ -371,7 +398,7 @@ private:
     void calculateStaticInundation(const QString &id, const QString &scenario_uuid,
                                    const std::atomic<bool> *cancel_requested) const;
     QString submitJob(const AnalysisRequest &request, const QJsonObject &storm_terrain,
-                      QString *error);
+                      const QString &place_id, QString *error);
     // Completed analyses owned by storms whose terrain request equals the given one.
     QStringList stormTerrains(const QJsonObject &storm_terrain) const;
     // The same for storms on the native grid that need a part of a completed
@@ -394,11 +421,16 @@ private:
     bool scenarioRetired(const QString &id, const QString &scenario_uuid) const;
     QString scenarioDirectory(const QString &id, const QString &scenario_uuid) const;
 
-    void restoreStorms();
+    // The storms of one place, instead of those known of it so far.
+    void restoreStorms(const QSharedPointer<StoragePlace> &place);
+    static QSharedPointer<Storm> readStorm(const QString &path);
     void stopStorms();
-    QString stormPath(const QString &storm_id) const;
+    QString stormPath(const Storm &storm) const;
     // Methods ending in Locked require storms_mutex.
     bool saveStormLocked(const Storm &storm) const;
+    // Throws if the storm cannot be changed because its place is not there or,
+    // unless that does not matter, because it is being moved.
+    void requireChangeableLocked(const Storm &storm, bool moving_allowed = false) const;
     QJsonObject stormJsonLocked(const Storm &storm, bool summary = false) const;
     bool resultUsableLocked(const Storm &storm) const;
     bool terrainReferencedLocked(const QString &id) const;
@@ -410,14 +442,58 @@ private:
     bool prepareStormTerrain(const QSharedPointer<StormRun> &run);
     void learnSpeed(const QSharedPointer<StormRun> &run, bool new_terrain);
     double freeMemoryBytes() const;
-    QJsonObject stormEstimateJson(const QJsonObject &settings, const QString &reusable_terrain) const;
-    QString reusableTerrainLocked(const QJsonObject &settings) const;
-    void requireCapacity(const QJsonObject &settings, const QString &reusable_terrain) const;
-    void makeRoomForTerrain(const QJsonObject &settings) const;
+    QJsonObject stormEstimateJson(const QJsonObject &settings, const QString &reusable_terrain,
+                                  const QString &place_id) const;
+    // Only terrain in the same place, so that no place needs another one.
+    QString reusableTerrainLocked(const QJsonObject &settings, const QString &place_id,
+                                  bool moving_allowed = false) const;
+    void requireCapacity(const QJsonObject &settings, const QString &reusable_terrain,
+                         const QString &place_id) const;
+    void makeRoomForTerrain(const QJsonObject &settings, const QString &place_id) const;
     QJsonObject stormProgress(const StormRun &run, const QJsonObject &terrain) const;
     void setStormStage(const QSharedPointer<StormRun> &run, const QString &stage);
     void finishStorm(const QSharedPointer<StormRun> &run, const QJsonObject &result,
                      const QString &failure);
+
+    // The methods up to moveGroup() are in storage_places.cpp.
+    bool loadPlaces(QString *error);
+    bool savePlaces() const;
+    QSharedPointer<StoragePlace> storagePlace(const QString &place_id) const;
+    QList<QSharedPointer<StoragePlace>> allPlaces() const;
+    QString placeDirectory(const QString &place_id) const;
+    QString placeName(const QString &place_id) const;
+    bool placeAvailable(const QString &place_id) const;
+    // Looks at the drive as well.
+    bool placePresent(const QString &place_id) const;
+    // The same; throws "Storage place not available".
+    void requirePlace(const QString &place_id) const;
+    std::shared_ptr<Internal::ElevationCache> placeCache(const QString &place_id) const;
+    std::vector<std::shared_ptr<Internal::ElevationCache>> elevationCaches() const;
+    // These require place_changes_mutex.
+    void openPlace(const QSharedPointer<StoragePlace> &place);
+    void closePlace(const QSharedPointer<StoragePlace> &place, bool files_gone);
+    // Copies of the storms of other places in the output directory, to know them
+    // while their drive is not connected.
+    QString rememberedStormPath(const QString &place_id, const QString &storm_id) const;
+    // Deletes what a move left behind, as far as its place is there.
+    void settleMoves();
+    bool settleMove(const MoveRecord &record);
+    QJsonObject storagePlaceJson(const StoragePlace &place, bool active, const QJsonArray &storms,
+                                 double bytes) const;
+    std::vector<StormGroup> stormGroupsLocked(const QStringList &storm_ids) const;
+    void runStorageMove(const QSharedPointer<StorageMove> &move);
+    void moveGroup(const QSharedPointer<StorageMove> &move, const StormGroup &group);
+    // Whether something that a client asked for writes files of these analyses.
+    bool writingFiles(const QStringList &jobs) const;
+    bool writingDerivedFiles(const QStringList &jobs) const;
+    // Whose folder an analysis is in.
+    QString jobPlace(const QString &id) const;
+    void setJobPlace(const QString &id, const QString &place_id);
+    // Lets new users of an analysis use its new folder. The result tells whether
+    // the last user of the old one has finished.
+    std::function<bool()> replaceJob(const QString &id);
+    // Without deleting anything.
+    void forgetCompletedJobs(const QString &place_id);
 
     QSharedPointer<Job> findJob(const QString &id) const;
     // Completed AND integrity-verified job, or null with an error message.
@@ -429,7 +505,7 @@ private:
     void verifyRestoredArtifacts();
     void pruneCoupledTasksLocked();
     QJsonObject jobJson(const QSharedPointer<Job> &job) const;
-    void restoreJobs();
+    void restoreJobs(const QString &directory, const QString &place_id);
     void runJob(const QSharedPointer<Job> &job);
     void scheduleTerrainJobs();
     bool writeManifest(const QSharedPointer<Job> &job,
@@ -438,8 +514,6 @@ private:
 
     ServiceConfig config;
     std::unique_ptr<Internal::CalculationSpeed> calculation_speed;
-    // Shared with discarded analyses, which hand over their elevations.
-    std::shared_ptr<Internal::ElevationCache> elevation_cache;
     mutable QMutex jobs_mutex;
     // Reserve scenario slots before CPU work, including synchronous callers.
     mutable QMutex rainfall_creation_mutex;
@@ -503,8 +577,36 @@ private:
     mutable QMutex scenario_pins_mutex;
     mutable QHash<QString, int> scenario_pins;
     mutable QSet<QString> retired_scenarios;
-    // Taken before any other mutex of the service, never while holding one.
+    // Opening, closing, adding and removing storage places. The first of all
+    // mutexes; storms_mutex comes next.
+    QMutex place_changes_mutex;
+    // Never held while taking another one.
+    mutable QMutex places_mutex;
+    QList<QSharedPointer<StoragePlace>> places; // the output directory first
+    QString active_place;
+    std::vector<MoveRecord> move_records;
+    struct JobPlace
+    {
+        QString place_id;
+        QString directory;
+    };
+    // Only for analyses outside the output directory. Entries stay: somebody
+    // can still be reading files of an analysis that was removed.
+    QHash<QString, JobPlace> job_places;
+    // Never held while taking another one either.
+    mutable QMutex move_mutex;
+    QSharedPointer<StorageMove> storage_move;
+    QThreadPool move_workers;
+    mutable QMutex job_switch_mutex;
+    mutable QWaitCondition job_switch_changed;
+    mutable QHash<QString, int> job_writers;
+    QSet<QString> switching_jobs;
+    // Taken before the mutexes above it, except for place_changes_mutex, and
+    // never while holding one.
     mutable QMutex storms_mutex;
+    // Those of the running move that have not arrived yet.
+    QSet<QString> moving_storms;
+    QSet<QString> moving_jobs;
     QHash<QString, QSharedPointer<Storm>> storm_map;
     QSharedPointer<StormRun> active_storm_run;
     QThreadPool storm_workers; // one calculation at a time

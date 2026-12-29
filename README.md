@@ -48,6 +48,7 @@ uncalibrated hydraulic controls. See [Product scope and open questions](docs/ROA
 [GeoTIFF fixture reader](docs/GEOTIFF.md).
 
 **Rainfall and static water:** [Saved storms](docs/SAVED_STORMS.md),
+[storage places](docs/STORAGE_PLACES.md) (Standalone),
 [Rainfall scenarios](docs/RAINFALL_SCENARIOS.md),
 [Runoff redistribution](docs/RUNOFF_REDISTRIBUTION.md),
 [Asynchronous redistribution](docs/ASYNCHRONOUS_REDISTRIBUTION.md),

@@ -90,6 +90,7 @@ Api::Api(AnalysisService &service, const ServiceConfig &config, const QJsonObjec
             {QStringLiteral("storm_flow"), true},
             {QStringLiteral("waterways"), true},
             {QStringLiteral("waterway_index"), true},
+            {QStringLiteral("storage_places"), this->config.storage_places},
             {QStringLiteral("authentication_required"), false},
             {QStringLiteral("terrain_jobs"), this->service.terrainJobCapacity()},
             {QStringLiteral("map_requests_per_analysis"), this->config.source.max_concurrent_requests}};
@@ -202,6 +203,7 @@ Api::Api(AnalysisService &service, const ServiceConfig &config, const QJsonObjec
     route("/v1/storms", Method::Get,
           [this](const ApiRequest &request)
     {
+        this->service.refreshStoragePlaces();
         const QUrlQuery query(request.url());
         std::optional<QString> project_id;
         if (query.hasQueryItem(QStringLiteral("project_id")))
@@ -284,6 +286,67 @@ Api::Api(AnalysisService &service, const ServiceConfig &config, const QJsonObjec
         const QJsonObject storm = this->service.storm(id, &error);
         return storm_response(storm, error);
     });
+
+    // The folders in which storms are saved; docs/STORAGE_PLACES.md describes
+    // the JSON. A server has no such routes.
+    if (this->config.storage_places)
+    {
+        route("/v1/storage-places", Method::Get, [this]()
+        {
+            return jsonResponse(this->service.storagePlaces());
+        });
+
+        route("/v1/storage-places", Method::Post, [this, storm_response](const ApiRequest &request)
+        {
+            QJsonObject body;
+            if (!readObject(request, &body))
+                return errorResponse(QStringLiteral("Invalid storage place JSON"), Status::BadRequest);
+            QString error;
+            const QJsonObject place = this->service.addStoragePlace(body, &error);
+            return storm_response(place, error, Status::Created);
+        });
+
+        route("/v1/storage-places/<arg>", Method::Patch,
+              [this, storm_response](const QString &id, const ApiRequest &request)
+        {
+            QJsonObject body;
+            if (!readObject(request, &body))
+                return errorResponse(QStringLiteral("Invalid storage place JSON"), Status::BadRequest);
+            QString error;
+            const QJsonObject place = this->service.changeStoragePlace(id, body, &error);
+            return storm_response(place, error);
+        });
+
+        route("/v1/storage-places/<arg>", Method::Delete, [this, storm_response](const QString &id)
+        {
+            QString error;
+            this->service.removeStoragePlace(id, &error);
+            return storm_response(QJsonObject{{QStringLiteral("id"), id},
+                                              {QStringLiteral("removed"), true}}, error);
+        });
+
+        route("/v1/storage-move", Method::Get, [this]()
+        {
+            return jsonResponse(this->service.storageMove());
+        });
+
+        route("/v1/storage-move", Method::Post, [this, storm_response](const ApiRequest &request)
+        {
+            QJsonObject body;
+            if (!readObject(request, &body))
+                return errorResponse(QStringLiteral("Invalid storage move JSON"), Status::BadRequest);
+            QString error;
+            const QJsonObject move = this->service.moveStorms(body, &error);
+            return storm_response(move, error, Status::Accepted);
+        });
+
+        route("/v1/storage-move", Method::Delete, [this, storm_response]()
+        {
+            QString error;
+            this->service.cancelStorageMove(&error);
+            return storm_response(this->service.storageMove(), error, Status::Accepted);
+        });
+    }
 
     // UUID-addressed basin hierarchy endpoints. The same operations are
     // available to an embedded GUI through AOWIS::HydrologyService.

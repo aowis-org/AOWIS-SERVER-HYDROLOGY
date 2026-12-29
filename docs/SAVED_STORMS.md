@@ -114,6 +114,7 @@ to outline the simulated area. List entries omit `geometry` and
 | `ready` | `result` belongs to the current settings |
 | `outdated` | `result` belongs to earlier settings |
 | `failed` | The last calculation failed; `error` says why |
+| `unavailable` | Its [storage place](STORAGE_PLACES.md) is away; not with the HTTP server |
 
 **`result` is independent of `state`.** It is present whenever there is something
 to show: a previous result stays viewable during a recalculation and after a
@@ -273,6 +274,9 @@ reused, changed or removed by storms. `tools/prune_hydrology_analyses.py` in tur
 skips analyses of storms.
 
 Two servers must not share one output directory.
+
+An application that contains Hydrology can keep storms in further folders; see
+[storage places](STORAGE_PLACES.md).
 
 ## C++ interface
 

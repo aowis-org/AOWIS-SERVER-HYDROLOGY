@@ -70,6 +70,9 @@ with `AOWIS_HYDROLOGY_USE_LOCAL_MAP=ON`, or the caller can inject
 `ServiceConfig::terrain_reader`. This callback executes in analysis worker
 threads and must remain reentrant if `max_concurrent_analyses` exceeds one.
 
+With `ServiceConfig::storage_places` the user of the host application can keep storms
+in several folders and move them between these; see [storage places](STORAGE_PLACES.md).
+
 The HTTP adapter delegates to `AnalysisService`, rather than implementing a
 second hydrology engine. Results and errors should remain consistent across
 C++ and HTTP integrations. See the [README](../README.md) for build examples

@@ -6,6 +6,7 @@
 #include <aowis/hydrology/travel_time_inflows.h>
 
 #include "scenario_pin.h"
+#include "storage_places.h"
 #include "service_limits.h"
 
 #include <QCryptographicHash>
@@ -709,6 +710,7 @@ QJsonObject AnalysisService::startCoupledSimulation(const QString &id,
     // job until the worker is done keeps its files from being deleted meanwhile.
     const QSharedPointer<Job> pinned_job = completedJob(id, error);
     if (!pinned_job) return {};
+    const JobWriter writer(*this, id);
     try
     {
         const QByteArray request_bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
@@ -755,7 +757,7 @@ QJsonObject AnalysisService::startCoupledSimulation(const QString &id,
             this->coupled_tasks.insert(id + QLatin1Char('/') + task->id, task);
             this->coupled_task_order.enqueue(id + QLatin1Char('/') + task->id);
         }
-        const QString folder = simulationFolder(QDir(this->config.output_directory).filePath(id), task->id);
+        const QString folder = simulationFolder(jobDirectory(id), task->id);
         try
         {
             if (!QDir().mkpath(folder))
@@ -789,7 +791,7 @@ QJsonObject AnalysisService::startCoupledSimulation(const QString &id,
 void AnalysisService::runCoupledTask(const QSharedPointer<CoupledTask> &task)
 {
     const QString folder = simulationFolder(
-        QDir(this->config.output_directory).filePath(task->analysis_id), task->id);
+        jobDirectory(task->analysis_id), task->id);
     QString final_state = QStringLiteral("completed");
     QString message;
     std::uint64_t accepted = 0;
@@ -808,7 +810,7 @@ void AnalysisService::runCoupledTask(const QSharedPointer<CoupledTask> &task)
         const QJsonArray connections = task->request.value(QStringLiteral("connections")).toArray();
         SpillGeometry geometry;
         if (!connections.isEmpty())
-            geometry = loadGeometry(QDir(this->config.output_directory).filePath(task->analysis_id),
+            geometry = loadGeometry(jobDirectory(task->analysis_id),
                                     analysis, this->config.maximum_coupled_dem_cells, &task->cancelled);
         SimulationInput input = parseInput(task->request, &geometry,
             task->request.contains(QStringLiteral("scenario_forcing")));
@@ -818,7 +820,7 @@ void AnalysisService::runCoupledTask(const QSharedPointer<CoupledTask> &task)
             const ScenarioPin pin(*this, task->analysis_id,
                                   parseScenarioForcing(task->request).scenario_id);
             PreparedForcing prepared = buildScenarioForcing(
-                QDir(this->config.output_directory).filePath(task->analysis_id),
+                jobDirectory(task->analysis_id),
                 analysis, task->request, input.reservoirs,
                 this->config.maximum_coupled_dem_cells, &task->cancelled);
             input.intervals = std::move(prepared.intervals);
@@ -910,7 +912,7 @@ QJsonObject AnalysisService::coupledSimulationStatus(const QString &id,
     }
     try
     {
-        const QString folder = simulationFolder(QDir(this->config.output_directory).filePath(id), simulation_id);
+        const QString folder = simulationFolder(jobDirectory(id), simulation_id);
         QJsonObject manifest = readManifest(folder);
         requireSimulation(manifest.value(QStringLiteral("id")) == simulation_id &&
             manifest.value(QStringLiteral("job_id")) == id,
@@ -964,7 +966,7 @@ QJsonObject AnalysisService::coupledSimulationSnapshots(const QString &id,
     }
     try
     {
-        const QString folder = simulationFolder(QDir(this->config.output_directory).filePath(id), simulation_id);
+        const QString folder = simulationFolder(jobDirectory(id), simulation_id);
         return readPage(folder, readManifest(folder), offset, limit);
     }
     catch (const std::exception &ex)

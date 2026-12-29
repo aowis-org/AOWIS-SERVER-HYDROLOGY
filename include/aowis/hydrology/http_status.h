@@ -39,7 +39,7 @@ inline HttpStatus statusForError(const QString &error, HttpStatus fallback)
         error.contains(QLatin1String("not ready")) || starts("No active") ||
         starts("Inundation unavailable"))
         return HttpStatus::Conflict;
-    if (starts("Storm too large"))
+    if (starts("Storm too large") || starts("Storm is being moved") || starts("Storage "))
         return HttpStatus::Conflict;
     if (starts("Unknown"))
         return HttpStatus::NotFound;
